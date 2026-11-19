@@ -1,4 +1,4 @@
-import { useEffect, useState, FormEvent } from 'react';
+import { useEffect, useRef, useState, FormEvent } from 'react';
 import { Invoice } from '../../types/invoice';
 import { createExpense, getSiteBalance } from '../../api/pettyCash';
 import { PettyCashBalance } from '../../types/pettyCash';
@@ -24,6 +24,9 @@ export default function PayFromPettyCashModal({ invoice, onClose, onDone }: Prop
   const missingPoNumber = !invoice.po_number || !invoice.po_number.trim();
 
   const [amount, setAmount] = useState(String(capped ? Math.min(remaining, DEFAULT_MINOR_LIMIT) : remaining));
+  // Set once the user types an amount, so the limit-based prefill below never
+  // overwrites what they entered.
+  const amountEdited = useRef(false);
   const [spentOn, setSpentOn] = useState(today);
   const [remarks, setRemarks] = useState('');
   const [balanceInfo, setBalanceInfo] = useState<PettyCashBalance | null>(null);
@@ -41,6 +44,14 @@ export default function PayFromPettyCashModal({ invoice, onClose, onDone }: Prop
       .then(setBalanceInfo)
       .catch(err => setBalanceError(err instanceof Error ? err.message : 'Failed to load petty cash balance'));
   }, [invoice.site]);
+
+  // The initial prefill runs before this project's limit has loaded, so it can
+  // only use the ₹50,000 default. Once the real limit arrives (e.g. ₹5,00,000
+  // set in Project Master), re-seed the amount with it.
+  useEffect(() => {
+    if (!capped || !balanceInfo || amountEdited.current) return;
+    setAmount(String(Math.min(remaining, Number(balanceInfo.payment_limit))));
+  }, [capped, balanceInfo, remaining]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -120,7 +131,7 @@ export default function PayFromPettyCashModal({ invoice, onClose, onDone }: Prop
           <div>
             <label className="block text-xs text-gray-500 mb-1">Amount (₹)</label>
             <input type="number" min="1" step="1" value={amount}
-              onChange={e => setAmount(e.target.value)} required
+              onChange={e => { amountEdited.current = true; setAmount(e.target.value); }} required
               className="w-full px-3 py-2.5 border border-gray-200 rounded-lg text-sm" />
           </div>
           <div>

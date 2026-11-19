@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, FormEvent } from 'react';
 import { Invoice } from '../../types/invoice';
 import { createExpense, getSiteBalance } from '../../api/pettyCash';
 import { PettyCashBalance } from '../../types/pettyCash';
@@ -26,6 +26,8 @@ export default function SiteBulkPayModal({ invoices, site, onClose, onDone }: Pr
   }, [invoices]);
 
   const [allocs, setAllocs] = useState<Record<string, string>>(initialAllocs);
+  // Rows the user has typed into — the limit-based prefill below leaves these alone.
+  const editedIds = useRef(new Set<string>());
   const [spentOn, setSpentOn] = useState(today);
   const [remarks, setRemarks] = useState('');
   const [balanceInfo, setBalanceInfo] = useState<PettyCashBalance | null>(null);
@@ -41,6 +43,23 @@ export default function SiteBulkPayModal({ invoices, site, onClose, onDone }: Pr
       .then(setBalanceInfo)
       .catch(() => setBalanceInfo(null));
   }, [site]);
+
+  // The initial allocations are computed before this project's limit has
+  // loaded, so they can only use the ₹50,000 default. Once the real limit
+  // arrives (e.g. ₹5,00,000 set in Project Master), re-seed every row the user
+  // hasn't touched.
+  useEffect(() => {
+    if (!balanceInfo) return;
+    const limit = Number(balanceInfo.payment_limit);
+    setAllocs(prev => {
+      const next = { ...prev };
+      for (const inv of invoices) {
+        if (editedIds.current.has(inv.id)) continue;
+        next[inv.id] = String(Math.min(Number(inv.effective_payable ?? inv.invoice_amount), limit));
+      }
+      return next;
+    });
+  }, [balanceInfo, invoices]);
 
   const total = Object.values(allocs).reduce((s, v) => s + (Number(v) || 0), 0);
   const overLimitIds = invoices.filter(inv => Number(allocs[inv.id] || 0) > minorLimit).map(i => i.id);
@@ -134,7 +153,7 @@ export default function SiteBulkPayModal({ invoices, site, onClose, onDone }: Pr
                         <input
                           type="number" min="0" step="1"
                           value={allocs[inv.id] ?? ''}
-                          onChange={e => setAllocs(prev => ({ ...prev, [inv.id]: e.target.value }))}
+                          onChange={e => { editedIds.current.add(inv.id); setAllocs(prev => ({ ...prev, [inv.id]: e.target.value })); }}
                           className={`w-full px-2 py-1.5 border rounded text-sm text-right ${overLimit ? 'border-red-300 bg-red-50' : 'border-gray-200'}`}
                         />
                         {overLimit && <div className="text-[10px] text-red-600 mt-0.5">Above ₹{minorLimit.toLocaleString('en-IN')}</div>}
