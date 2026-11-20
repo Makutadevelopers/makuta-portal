@@ -550,6 +550,19 @@ export async function revertInvoicePayments(req: Request, res: Response, next: N
         return { status: 400, body: { error: 'Bad Request', message: 'This invoice has no payments to revert' } };
       }
 
+      // If any of these payments were made from petty cash, free the float
+      // back up too. petty_cash_expenses.payment_id is ON DELETE SET NULL (not
+      // cascade), so deleting the payment below would otherwise just orphan the
+      // expense row — still debited, no longer linked to anything — leaving
+      // the site's float permanently short by that amount. Must run before the
+      // DELETE below, while payment_id is still set to match against.
+      const paymentIds = payments.map(p => p.id);
+      await tx.query(
+        `UPDATE petty_cash_expenses SET deleted_at = NOW(), deleted_by = $1
+         WHERE payment_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+        [userId, paymentIds]
+      );
+
       // Hard-delete the payments, then re-tally every cheque they touched.
       const txnIds = [...new Set(payments.map(p => p.bank_txn_id).filter((id): id is string => !!id))];
       await tx.query(`DELETE FROM payments WHERE invoice_id = $1`, [invoiceId]);
