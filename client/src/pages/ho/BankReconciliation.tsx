@@ -301,7 +301,11 @@ export default function BankReconciliation() {
               </tr>
             </thead>
             <tbody>
-              {r.allocations.map(a => (
+              {/* A cheque can span sites, so the transaction row stays visible
+                  when any one allocation matches the project filter — but the
+                  breakdown underneath should only show that project's own
+                  invoices, not every site the cheque happened to touch. */}
+              {r.allocations.filter(a => fSite === 'All' || a.site === fSite).map(a => (
                 <tr key={a.payment_id} className="border-t border-gray-50">
                   <td className="px-3 py-2 font-medium text-gray-900">{a.invoice_no}</td>
                   <td className="px-3 py-2 text-gray-700">{a.vendor_name}</td>
