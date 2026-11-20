@@ -85,17 +85,40 @@ export async function getCashflow(req: Request, res: Response, next: NextFunctio
       params
     );
 
-    // Cashflow: grouped by payment_month (matches Google Sheet Cashflow Summary)
+    // Cashflow: grouped by payment_month (matches Google Sheet Cashflow Summary).
+    // Combines both settlement paths that reduce a vendor's payable — actual
+    // payments (cash/cheque/NEFT/RTGS/IMPS/UPI/petty_cash all live in one
+    // `payments` table regardless of type, so no type filter is needed here)
+    // and credit note allocations, which settle part of an invoice without any
+    // money moving and previously fell out of this total entirely. A credit
+    // note has no payment_date of its own, so allocated_at (when HO applied
+    // the credit) stands in for it.
+    const rawLabelExpr = byVendor ? 'COALESCE(v.name, i.vendor_name)' : 'i.purpose';
+    const outerLabelExpr = byVendor ? 'MAX(raw_label)' : 'grp';
     const cashflow = await query<PivotRow>(
-      `SELECT
-         TO_CHAR(COALESCE(p.payment_month, p.payment_date), 'YYYY-MM') AS month,
-         ${labelExpr} AS purpose,
-         SUM(p.amount) AS total
-       FROM payments p
-       JOIN invoices i ON i.id = p.invoice_id
-       ${vendorJoin}
-       ${whereClause}
-       GROUP BY TO_CHAR(COALESCE(p.payment_month, p.payment_date), 'YYYY-MM'), ${groupExpr}
+      `SELECT month, ${outerLabelExpr} AS purpose, SUM(amount) AS total
+       FROM (
+         SELECT
+           TO_CHAR(COALESCE(p.payment_month, p.payment_date), 'YYYY-MM') AS month,
+           ${groupExpr} AS grp,
+           ${rawLabelExpr} AS raw_label,
+           p.amount AS amount
+         FROM payments p
+         JOIN invoices i ON i.id = p.invoice_id
+         ${vendorJoin}
+         ${whereClause}
+         UNION ALL
+         SELECT
+           TO_CHAR(cna.allocated_at, 'YYYY-MM') AS month,
+           ${groupExpr} AS grp,
+           ${rawLabelExpr} AS raw_label,
+           cna.allocated_amount AS amount
+         FROM credit_note_allocations cna
+         JOIN invoices i ON i.id = cna.invoice_id
+         ${vendorJoin}
+         ${whereClause}
+       ) combined
+       GROUP BY month, grp
        ORDER BY month, purpose`,
       params
     );
