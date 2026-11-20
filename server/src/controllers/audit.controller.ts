@@ -27,7 +27,7 @@ export async function getAuditLogs(_req: Request, res: Response, next: NextFunct
   try {
     const logs = await query<AuditRow>(
       `SELECT
-         a.id, a.user_id, u.name AS user_name,
+         a.id, a.user_id, COALESCE(u.name, 'System') AS user_name,
          a.action, a.invoice_id, a.metadata, a.created_at,
          i.invoice_no AS invoice_no,
          i.site       AS invoice_site,
