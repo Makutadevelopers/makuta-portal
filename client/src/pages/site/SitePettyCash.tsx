@@ -146,19 +146,31 @@ export default function SitePettyCash() {
   function outstandingOf(i: typeof payableInvoices[number]) {
     return Number(i.balance ?? i.invoice_amount);
   }
+  // A leftover under ₹1 (e.g. ₹0.68 after HO paid net of TDS rounding) counts
+  // as paid here: the Amount box only takes whole rupees, so it could never be
+  // paid from this form anyway — picking it only led to "exceeds outstanding
+  // invoice balance of ₹0.68".
   function isSettled(i: typeof payableInvoices[number]) {
-    return outstandingOf(i) <= 0;
+    return outstandingOf(i) < 1;
   }
 
   function invoiceLabel(i: typeof payableInvoices[number]) {
-    return `${i.vendor_name} · ${i.invoice_no} · ${formatINR(Number(i.invoice_amount))}`;
+    const due = outstandingOf(i);
+    const total = Number(i.invoice_amount);
+    return due < total
+      ? `${i.vendor_name} · ${i.invoice_no} · due ${formatINR(due)} of ${formatINR(total)}`
+      : `${i.vendor_name} · ${i.invoice_no} · ${formatINR(total)}`;
   }
 
   function selectPayableInvoice(i: typeof payableInvoices[number]) {
     if (isSettled(i)) return;
     setPInvoiceId(i.id);
     setPInvoiceSearch(invoiceLabel(i));
-    setPAmount(String(i.invoice_amount));
+    // Fill in what is still due (not the full invoice amount — a part-paid
+    // invoice would be refused), capped at the site's per-payment limit and
+    // the cash on hand. Whole rupees, like the Amount box.
+    const due = Math.floor(outstandingOf(i));
+    setPAmount(String(Math.max(0, Math.min(due, minorLimit, Math.floor(currentBalance)))));
     setPInvoiceDropdownOpen(false);
   }
 
