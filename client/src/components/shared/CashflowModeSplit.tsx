@@ -1,6 +1,9 @@
 // Cashflow total split by how it was settled: online, cheque, cash, petty cash and
 // credit note. Sits above the category table on the Cashflow (Payments) tab.
-import { CashflowDrill, SettlementMode } from '../../types/cashflow';
+//
+// Petty cash and credit note amounts also carry a small breakdown inside the cell:
+// what came in and what is still left. Only the main amount counts in the total.
+import { CashflowDrill, CashflowMovement, SettlementMode } from '../../types/cashflow';
 import { formatINR } from '../../utils/formatters';
 import CashflowAmount from './CashflowAmount';
 
@@ -12,6 +15,9 @@ export interface CashflowModeRow {
 
 interface Props {
   rows: CashflowModeRow[];
+  /** Null when they don't apply to the current filters or role. */
+  creditNotes?: CashflowMovement[] | null;
+  pettyCash?: CashflowMovement[] | null;
   months: string[];
   monthLabel: (month: string) => string;
   onDrill: (drill: CashflowDrill) => void;
@@ -21,16 +27,63 @@ const MODES: { key: SettlementMode; label: string; hint?: string }[] = [
   { key: 'online', label: 'Online', hint: 'NEFT, RTGS, IMPS, UPI' },
   { key: 'cheque', label: 'Cheque' },
   { key: 'cash', label: 'Cash' },
-  { key: 'petty_cash', label: 'Petty Cash' },
-  { key: 'credit_note', label: 'Credit Note' },
+  { key: 'petty_cash', label: 'Petty Cash', hint: 'paid against bills' },
+  { key: 'credit_note', label: 'Credit Note', hint: 'allocated to invoices' },
 ];
 
-export default function CashflowModeSplit({ rows, months, monthLabel, onDrill }: Props) {
+function sumOf(movements: CashflowMovement[], kind: string, from: string, to: string): number {
+  return movements.reduce(
+    (s, r) => (r.kind === kind && r.month >= from && r.month <= to ? s + Number(r.total) : s),
+    0,
+  );
+}
+
+/** What is left at the end of `to`, counting everything since the beginning. */
+function balanceAt(movements: CashflowMovement[], to: string): number {
+  return movements.reduce(
+    (s, r) => (r.month <= to ? s + (r.kind === 'received' ? 1 : -1) * Number(r.total) : s),
+    0,
+  );
+}
+
+// Balance and Unallocated are running figures, so they show even when zero.
+function Breakdown({ items }: { items: [label: string, value: number][] }) {
+  return (
+    <div className="mt-1 space-y-0.5 text-[11px] font-normal text-gray-500">
+      {items.filter(([label, value]) => value !== 0 || label === 'Balance' || label === 'Unallocated').map(([label, value]) => (
+        <div key={label}>{label} {formatINR(value)}</div>
+      ))}
+    </div>
+  );
+}
+
+export default function CashflowModeSplit({ rows, creditNotes, pettyCash, months, monthLabel, onDrill }: Props) {
   function amount(mode: SettlementMode, month: string): number {
     return rows.reduce(
       (sum, r) => (r.mode === mode && r.month === month ? sum + Number(r.total) : sum),
       0,
     );
+  }
+
+  function breakdown(mode: SettlementMode, from: string, to: string) {
+    if (mode === 'credit_note' && creditNotes?.length) {
+      return (
+        <Breakdown items={[
+          ['Total', sumOf(creditNotes, 'received', from, to)],
+          ['Unallocated', balanceAt(creditNotes, to)],
+        ]} />
+      );
+    }
+    if (mode === 'petty_cash' && pettyCash?.length) {
+      return (
+        <Breakdown items={[
+          ['Received', sumOf(pettyCash, 'received', from, to)],
+          ['Other exp.', sumOf(pettyCash, 'other', from, to)],
+          ['Balance', balanceAt(pettyCash, to)],
+        ]} />
+      );
+    }
+    return null;
   }
 
   const lines = MODES.map(m => {
@@ -61,7 +114,7 @@ export default function CashflowModeSplit({ rows, months, monthLabel, onDrill }:
         </thead>
         <tbody>
           {lines.map(l => (
-            <tr key={l.key}>
+            <tr key={l.key} className="align-top">
               <td className="px-4 py-2.5 font-medium text-gray-900 sticky left-0 bg-white z-10 whitespace-nowrap border-t border-gray-50">
                 {l.label}
                 {l.hint && <span className="ml-1.5 text-xs font-normal text-gray-400">{l.hint}</span>}
@@ -71,12 +124,14 @@ export default function CashflowModeSplit({ rows, months, monthLabel, onDrill }:
                   {v !== 0
                     ? <CashflowAmount onClick={() => onDrill({ from: months[i], to: months[i], mode: l.key })}>{formatINR(v)}</CashflowAmount>
                     : '—'}
+                  {breakdown(l.key, months[i], months[i])}
                 </td>
               ))}
               <td className="px-4 pl-6 py-2.5 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-t border-gray-100">
                 <CashflowAmount onClick={l.total !== 0 ? () => onDrill({ ...allMonths, mode: l.key }) : undefined}>
                   {formatINR(l.total)}
                 </CashflowAmount>
+                {breakdown(l.key, allMonths.from, allMonths.to)}
               </td>
             </tr>
           ))}
