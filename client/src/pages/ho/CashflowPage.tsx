@@ -3,6 +3,7 @@ import { useSites } from '../../hooks/useSites';
 import { apiFetch } from '../../api/client';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
+import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -15,6 +16,7 @@ interface PivotRow {
 interface CashflowResponse {
   expenditure: PivotRow[];
   cashflow: PivotRow[];
+  cashflowByMode?: CashflowModeRow[];
 }
 
 // Default to the latest 6 months — wider periods make the table hard to scan
@@ -174,6 +176,10 @@ export default function CashflowPage() {
                   : `Showing recent ${visibleMonths.length} of ${months.length} months — show ${hiddenMonthCount} older`}
               </button>
             </div>
+          )}
+
+          {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
+            <CashflowModeSplit rows={data.cashflowByMode} months={visibleMonths} monthLabel={monthLabel} />
           )}
 
           {/* Pivot table.
