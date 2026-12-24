@@ -4,6 +4,7 @@ import AppShell from '../../components/layout/AppShell';
 import ExportButton from '../../components/shared/ExportButton';
 import { getBankReconciliation, verifyBankTxn, updateBankTxnDate, updateBankTxnRef, revertBankTxn, BankReconciliationRow, BankTxnAllocation } from '../../api/reconciliation';
 import { formatINR, formatDate } from '../../utils/formatters';
+import { scopeToSite, ReconciliationScope } from '../../utils/reconciliationScope';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useAuth } from '../../hooks/useAuth';
 import { useIsMobile } from '../../hooks/useIsMobile';
@@ -24,6 +25,8 @@ function vendorSummary(allocations: BankTxnAllocation[]): string {
   if (names.length === 1) return names[0];
   return `${names[0]} +${names.length - 1}`;
 }
+
+type ScopedRow = BankReconciliationRow & { scope: ReconciliationScope };
 
 export default function BankReconciliation() {
   // Projects come from the DB-backed Project Master (HO manages them at
@@ -177,24 +180,26 @@ export default function BankReconciliation() {
     return [...set].sort().reverse();
   }, [rows]);
 
-  const filtered = useMemo(() => rows.filter(r => {
+  // `scope` is the selected project's part of each transaction. The row itself is
+  // left whole because edit, verify and revert always act on the entire cheque.
+  const filtered = useMemo(() => rows.map(r => ({ ...r, scope: scopeToSite(r, fSite) })).filter(r => {
     if (fType !== 'All' && r.txn_type !== fType) return false;
     if (fMonth !== 'All' && r.txn_date?.slice(0, 7) !== fMonth) return false;
     if (fVerified === 'Verified' && !r.verified_at) return false;
     if (fVerified === 'Pending' && r.verified_at) return false;
     // A transaction matches a site filter when any of its allocations
     // settles an invoice for that site (a cheque can span sites).
-    if (fSite !== 'All' && !r.allocations.some(a => a.site === fSite)) return false;
+    if (fSite !== 'All' && r.scope.allocations.length === 0) return false;
     if (search) {
       const q = search.toLowerCase();
-      const vendors = r.allocations.map(a => a.vendor_name).join(' ');
+      const vendors = r.scope.allocations.map(a => a.vendor_name).join(' ');
       if (!`${r.txn_ref} ${r.bank ?? ''} ${vendors}`.toLowerCase().includes(q)) return false;
     }
     return true;
   }), [rows, search, fType, fSite, fMonth, fVerified]);
 
-  const totalTxn = filtered.reduce((s, r) => s + r.txn_amount, 0);
-  const totalAlloc = filtered.reduce((s, r) => s + r.allocated_total, 0);
+  const totalTxn = filtered.reduce((s, r) => s + r.scope.txnAmount, 0);
+  const totalAlloc = filtered.reduce((s, r) => s + r.scope.allocatedTotal, 0);
   const untally = filtered.filter(r => !r.tally_ok).length;
   const verifiedCount = filtered.filter(r => r.verified_at).length;
 
@@ -251,6 +256,19 @@ export default function BankReconciliation() {
     );
   }
 
+  // Cheque amount, or the selected project's share with the real bank amount
+  // underneath, which is what the bank statement shows.
+  function renderTxnAmount(r: ScopedRow): ReactNode {
+    return (
+      <>
+        {formatINR(r.scope.txnAmount)}
+        {r.scope.isSplit && (
+          <div className="text-[11px] font-normal text-gray-400">of {formatINR(r.txn_amount)}</div>
+        )}
+      </>
+    );
+  }
+
   // The Tallied / Mismatch pill.
   function renderTallyBadge(r: BankReconciliationRow): ReactNode {
     return r.tally_ok ? (
@@ -282,7 +300,7 @@ export default function BankReconciliation() {
   }
 
   // The expanded per-invoice allocations block (identical for table + card).
-  function renderAllocations(r: BankReconciliationRow): ReactNode {
+  function renderAllocations(r: ScopedRow): ReactNode {
     return (
       <>
         <div className="text-xs font-medium text-gray-500 mb-2">Invoices paid by this transaction</div>
@@ -305,7 +323,7 @@ export default function BankReconciliation() {
                   when any one allocation matches the project filter — but the
                   breakdown underneath should only show that project's own
                   invoices, not every site the cheque happened to touch. */}
-              {r.allocations.filter(a => fSite === 'All' || a.site === fSite).map(a => (
+              {r.scope.allocations.map(a => (
                 <tr key={a.payment_id} className="border-t border-gray-50">
                   <td className="px-3 py-2 font-medium text-gray-900">{a.invoice_no}</td>
                   <td className="px-3 py-2 text-gray-700">{a.vendor_name}</td>
@@ -321,13 +339,27 @@ export default function BankReconciliation() {
                   </td>
                 </tr>
               ))}
-              <tr className="border-t-2 border-gray-200 bg-gray-50/60">
-                <td colSpan={4} className="px-3 py-2 text-right text-gray-500">Cheque / Txn Amount</td>
+              {r.scope.isSplit && (
+                <>
+                  <tr className="border-t-2 border-gray-200 bg-gray-50/60">
+                    <td colSpan={4} className="px-3 py-2 text-right font-medium text-gray-700">{fSite} Total</td>
+                    <td className="px-3 py-2 text-right font-medium text-gray-900">{formatINR(r.scope.allocatedTotal)}</td>
+                    <td></td>
+                  </tr>
+                  <tr className="bg-gray-50/60">
+                    <td colSpan={4} className="px-3 py-2 text-right text-gray-500">Other Projects</td>
+                    <td className="px-3 py-2 text-right font-medium text-gray-900">{formatINR(r.allocated_total - r.scope.allocatedTotal)}</td>
+                    <td></td>
+                  </tr>
+                </>
+              )}
+              <tr className={`bg-gray-50/60 ${r.scope.isSplit ? '' : 'border-t-2 border-gray-200'}`}>
+                <td colSpan={4} className="px-3 py-2 text-right text-gray-500">{r.scope.isSplit ? 'Full ' : ''}Cheque / Txn Amount</td>
                 <td className="px-3 py-2 text-right font-medium text-gray-900">{formatINR(r.txn_amount)}</td>
                 <td></td>
               </tr>
               <tr className="bg-gray-50/60">
-                <td colSpan={4} className="px-3 py-2 text-right text-gray-500">Allocated Total</td>
+                <td colSpan={4} className="px-3 py-2 text-right text-gray-500">Allocated Total{r.scope.isSplit ? ' (all projects)' : ''}</td>
                 <td className="px-3 py-2 text-right font-medium text-gray-900">{formatINR(r.allocated_total)}</td>
                 <td></td>
               </tr>
@@ -436,9 +468,9 @@ export default function BankReconciliation() {
                       onClick={() => setExpanded(isOpen ? null : r.id)}
                     >
                       <div className="font-medium text-gray-900 truncate">{r.txn_ref}</div>
-                      <div className="text-xs text-gray-500 truncate">{vendorSummary(r.allocations)}</div>
+                      <div className="text-xs text-gray-500 truncate">{vendorSummary(r.scope.allocations)}</div>
                     </button>
-                    <div className="font-medium text-gray-900 text-right flex-shrink-0">{formatINR(r.txn_amount)}</div>
+                    <div className="font-medium text-gray-900 text-right flex-shrink-0">{renderTxnAmount(r)}</div>
                   </>
                 }
               >
@@ -458,7 +490,7 @@ export default function BankReconciliation() {
                 </div>
                 <CardField label="Payment Type" value={r.txn_type} />
                 <CardField label="Bank" value={r.bank ?? '—'} />
-                <CardField label="Allocated" value={formatINR(r.allocated_total)} />
+                <CardField label="Allocated" value={formatINR(r.scope.allocatedTotal)} />
                 <CardField
                   label="Balance"
                   value={formatINR(r.balance)}
@@ -471,7 +503,7 @@ export default function BankReconciliation() {
                     className="text-blue-600"
                     onClick={() => setExpanded(isOpen ? null : r.id)}
                   >
-                    {r.allocation_count} {r.allocation_count === 1 ? 'invoice' : 'invoices'} {isOpen ? '▲' : '▼'}
+                    {r.scope.allocations.length} {r.scope.allocations.length === 1 ? 'invoice' : 'invoices'} {isOpen ? '▲' : '▼'}
                   </button>
                   <span className="inline-flex items-center gap-1.5 text-gray-400">
                     Verified {renderVerifiedCheckbox(r)}
@@ -587,12 +619,12 @@ export default function BankReconciliation() {
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-gray-700 truncate">{vendorSummary(r.allocations)}</td>
+                      <td className="px-4 py-3 text-gray-700 truncate">{vendorSummary(r.scope.allocations)}</td>
                       <td className="px-4 py-3 text-gray-600 truncate">{r.bank ?? '—'}</td>
-                      <td className="px-4 py-3 text-right font-medium text-gray-900">{formatINR(r.txn_amount)}</td>
-                      <td className="px-4 py-3 text-right text-gray-700">{formatINR(r.allocated_total)}</td>
+                      <td className="px-4 py-3 text-right font-medium text-gray-900">{renderTxnAmount(r)}</td>
+                      <td className="px-4 py-3 text-right text-gray-700">{formatINR(r.scope.allocatedTotal)}</td>
                       <td className={`px-4 py-3 text-right font-medium ${r.tally_ok ? 'text-gray-400' : 'text-amber-600'}`}>{formatINR(r.balance)}</td>
-                      <td className="px-4 py-3 text-center text-gray-600">{r.allocation_count}</td>
+                      <td className="px-4 py-3 text-center text-gray-600">{r.scope.allocations.length}</td>
                       <td className="px-4 py-3 text-center">
                         {renderTallyBadge(r)}
                       </td>
