@@ -28,6 +28,13 @@ export interface ModeRow {
   total: number;
 }
 
+/** One month's movement in or out of a running balance. */
+export interface MovementRow {
+  month: string;
+  kind: string;
+  total: number;
+}
+
 export interface PaymentListFilters {
   /** Inclusive YYYY-MM range. */
   from: string;
@@ -207,6 +214,73 @@ export function getCashflowModeTotals(filters: CashflowFilters): Promise<ModeRow
      GROUP BY month, mode
      ORDER BY month, mode`,
     src.params
+  );
+}
+
+/** Site conditions shared by the balance queries, whose tables carry `site` directly. */
+function siteScope({ site, allowedSites }: CashflowFilters, column: string): { sql: string; params: (string | string[])[] } {
+  const params: (string | string[])[] = [];
+  let sql = '';
+  if (site !== 'All') {
+    params.push(site);
+    sql += ` AND ${column} = $${params.length}`;
+  }
+  if (allowedSites) {
+    params.push(allowedSites);
+    sql += ` AND ${column} = ANY($${params.length}::text[])`;
+  }
+  return { sql, params };
+}
+
+/**
+ * Every credit note by its own date ('received') and every allocation by the
+ * date it was applied ('allocated'). Received − allocated = unallocated credit.
+ * Scoped on the credit note's site, so balances agree with the Credit Notes page.
+ */
+export function getCreditNoteMovements(filters: CashflowFilters): Promise<MovementRow[]> {
+  const { sql, params } = siteScope(filters, 'cn.site');
+  let where = `cn.deleted_at IS NULL${sql}`;
+  if (filters.vendor) {
+    params.push(filters.vendor);
+    where += ` AND LOWER(TRIM(cn.vendor_name)) = LOWER(TRIM($${params.length}))`;
+  }
+  return query<MovementRow>(
+    `SELECT TO_CHAR(cn.cn_date, 'YYYY-MM') AS month, 'received' AS kind, SUM(cn.total_amount) AS total
+       FROM credit_notes cn
+      WHERE ${where}
+      GROUP BY 1
+     UNION ALL
+     SELECT TO_CHAR(a.allocated_at, 'YYYY-MM') AS month, 'allocated' AS kind, SUM(a.allocated_amount) AS total
+       FROM credit_note_allocations a
+       JOIN credit_notes cn ON cn.id = a.credit_note_id
+      WHERE ${where}
+      GROUP BY 1
+     ORDER BY 1, 2`,
+    params
+  );
+}
+
+/**
+ * Petty cash given to sites ('received') and spent from it, split into bills
+ * paid ('bills') and everything else ('other'). Received − bills − other = the
+ * same balance the Petty Cash page shows.
+ */
+export function getPettyCashMovements(filters: CashflowFilters): Promise<MovementRow[]> {
+  const { sql, params } = siteScope(filters, 'site');
+  return query<MovementRow>(
+    `SELECT TO_CHAR(given_on, 'YYYY-MM') AS month, 'received' AS kind, SUM(amount) AS total
+       FROM petty_cash_disbursements
+      WHERE deleted_at IS NULL${sql}
+      GROUP BY 1
+     UNION ALL
+     SELECT TO_CHAR(spent_on, 'YYYY-MM') AS month,
+            CASE WHEN invoice_id IS NOT NULL THEN 'bills' ELSE 'other' END AS kind,
+            SUM(amount) AS total
+       FROM petty_cash_expenses
+      WHERE deleted_at IS NULL${sql}
+      GROUP BY 1, 2
+     ORDER BY 1, 2`,
+    params
   );
 }
 
