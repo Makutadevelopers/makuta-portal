@@ -90,6 +90,22 @@ export function updateBankTxnRef(id: string, txn_ref: string): Promise<{
   });
 }
 
+// Correct the bank a cheque / transaction was paid from. The server also
+// rewrites the bank on every linked payment.
+export function updateBankTxnBank(id: string, bank: string): Promise<{
+  id: string;
+  txn_ref: string;
+  bank: string;
+  old_bank: string | null;
+  payments_updated: number;
+  unchanged: boolean;
+}> {
+  return apiFetch(`/reconciliation/${id}/bank`, {
+    method: 'PATCH',
+    body: JSON.stringify({ bank }),
+  });
+}
+
 // Reverse an entire cheque — deletes every payment under it, recomputes each
 // invoice's status, and removes the bank transaction. Requires a reason.
 export function revertBankTxn(id: string, reason: string): Promise<{

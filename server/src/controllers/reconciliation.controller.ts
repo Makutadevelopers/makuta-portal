@@ -778,3 +778,144 @@ export async function updateBankTxnRef(req: Request, res: Response, next: NextFu
     next(err);
   }
 }
+
+// ── Correct the bank a cheque / transaction was paid from ───────────────────
+// PATCH /api/reconciliation/:id/bank — HO only
+// The bank is denormalised onto every linked payment row, so both are updated
+// together. The verified tick is left alone, as it is for date and reference
+// corrections.
+const updateBankSchema = z.object({
+  bank: z.string().trim().min(1, 'Select a bank').max(100),
+});
+
+interface LinkedPaymentBankRow {
+  payment_id: string;
+  invoice_id: string;
+  old_bank: string | null;
+}
+
+export async function updateBankTxnBank(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { id } = req.params;
+    if (!z.string().uuid().safeParse(id).success) {
+      res.status(400).json({ error: 'Bad Request', message: 'Invalid transaction id' });
+      return;
+    }
+    const { bank: requested } = updateBankSchema.parse(req.body);
+    const { id: userId } = req.user!;
+
+    const result = await withTransaction(async (tx) => {
+      const txn = await tx.queryOne<{ id: string; txn_ref: string; bank: string | null }>(
+        `SELECT id, txn_ref, bank FROM bank_transactions WHERE id = $1 FOR UPDATE`,
+        [id]
+      );
+      if (!txn) {
+        return { status: 404, body: { error: 'Not Found', message: 'Bank transaction not found' } };
+      }
+      if (txn.bank === requested) {
+        return {
+          status: 200,
+          body: { id: txn.id, txn_ref: txn.txn_ref, bank: requested, old_bank: txn.bank, linked: [], unchanged: true },
+        };
+      }
+
+      // "Other" is always offered by the bank dropdown but isn't in Bank Master.
+      let newBank = 'Other';
+      if (requested !== 'Other') {
+        const known = await tx.queryOne<{ name: string }>(
+          `SELECT name FROM banks WHERE LOWER(name) = LOWER($1) AND active = TRUE`,
+          [requested]
+        );
+        if (!known) {
+          return { status: 400, body: { error: 'Bad Request', message: `"${requested}" is not an active bank in Bank Master` } };
+        }
+        newBank = known.name;
+      }
+
+      // Type + reference + bank + date identify one physical cheque (see
+      // syncBankTxnForPayment). Two rows sharing all four would get their
+      // payments mixed up on the next payment edit, so refuse to create that.
+      const clash = await tx.queryOne<{ id: string }>(
+        `SELECT other.id
+         FROM bank_transactions other
+         JOIN bank_transactions bt ON bt.id = $1
+         WHERE other.id <> bt.id
+           AND other.txn_type = bt.txn_type
+           AND other.txn_ref = bt.txn_ref
+           AND other.txn_date = bt.txn_date
+           AND other.bank = $2
+         LIMIT 1`,
+        [id, newBank]
+      );
+      if (clash) {
+        return {
+          status: 409,
+          body: {
+            error: 'Conflict',
+            message: `${txn.txn_ref} is already recorded under ${newBank} on the same date. To combine them, change the bank on the payment inside the invoice instead.`,
+          },
+        };
+      }
+
+      const linked = await tx.query<LinkedPaymentBankRow>(
+        `SELECT id AS payment_id, invoice_id, bank AS old_bank FROM payments WHERE bank_txn_id = $1`,
+        [id]
+      );
+      await tx.query(`UPDATE bank_transactions SET bank = $1 WHERE id = $2`, [newBank, id]);
+      await tx.query(`UPDATE payments SET bank = $1 WHERE bank_txn_id = $2`, [newBank, id]);
+
+      return {
+        status: 200,
+        body: { id: txn.id, txn_ref: txn.txn_ref, bank: newBank, old_bank: txn.bank, linked, unchanged: false },
+      };
+    });
+
+    if (result.status !== 200) {
+      res.status(result.status).json(result.body);
+      return;
+    }
+
+    const body = result.body as {
+      id: string; txn_ref: string; bank: string; old_bank: string | null;
+      linked: LinkedPaymentBankRow[]; unchanged: boolean;
+    };
+
+    if (!body.unchanged) {
+      try {
+        await logAudit({
+          userId,
+          action: `Edited cheque bank: ${body.txn_ref} · ${body.old_bank ?? '—'} → ${body.bank}`,
+          metadata: {
+            bank_txn_id: body.id, before: body.old_bank, after: body.bank,
+            payments_updated: body.linked.length,
+          },
+        });
+        // Per-payment "Edited payment" rows mark each bank as a human edit, so
+        // repair migrations leave it alone (see CLAUDE.md).
+        for (const l of body.linked) {
+          await logAudit({
+            userId,
+            action: `Edited payment: bank ${l.old_bank ?? '—'} → ${body.bank} (via cheque ${body.txn_ref})`,
+            invoiceId: l.invoice_id,
+            metadata: {
+              paymentId: l.payment_id,
+              bank_txn_id: body.id,
+              before: { bank: l.old_bank },
+              after: { bank: body.bank },
+              via_cheque_bank_edit: true,
+            },
+          });
+        }
+      } catch (err) {
+        console.error('[audit] updateBankTxnBank audit log failed:', err);
+      }
+    }
+
+    res.json({
+      id: body.id, txn_ref: body.txn_ref, bank: body.bank, old_bank: body.old_bank,
+      payments_updated: body.linked.length, unchanged: body.unchanged,
+    });
+  } catch (err) {
+    next(err);
+  }
+}

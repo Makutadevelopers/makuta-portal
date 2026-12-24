@@ -9,7 +9,7 @@ import { authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/rbac';
 import {
   bulkPay, listReconciliation, verifyReconciliation, updateReconciliationDate,
-  updateBankTxnRef, revertBankTxn,
+  updateBankTxnRef, updateBankTxnBank, revertBankTxn,
 } from '../controllers/reconciliation.controller';
 
 const router = Router();
@@ -23,6 +23,8 @@ router.patch('/:id/verify', requireRole(['ho', 'mgmt']), verifyReconciliation);
 router.patch('/:id/date', requireRole(['ho']), updateReconciliationDate);
 // Correct a mistyped cheque / transaction reference (syncs linked payments).
 router.patch('/:id/ref', requireRole(['ho']), updateBankTxnRef);
+// Correct the bank a cheque / transaction was paid from (syncs linked payments).
+router.patch('/:id/bank', requireRole(['ho']), updateBankTxnBank);
 // Reverse an entire cheque: deletes every linked payment, recomputes each
 // invoice's status, and removes the bank transaction row.
 router.post('/:id/revert', requireRole(['ho']), revertBankTxn);

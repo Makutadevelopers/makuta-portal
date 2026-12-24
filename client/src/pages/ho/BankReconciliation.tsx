@@ -2,7 +2,8 @@ import { Fragment, ReactNode, useEffect, useMemo, useState } from 'react';
 import { useSites } from '../../hooks/useSites';
 import AppShell from '../../components/layout/AppShell';
 import ExportButton from '../../components/shared/ExportButton';
-import { getBankReconciliation, verifyBankTxn, updateBankTxnDate, updateBankTxnRef, revertBankTxn, BankReconciliationRow, BankTxnAllocation } from '../../api/reconciliation';
+import BankSelect from '../../components/shared/BankSelect';
+import { getBankReconciliation, verifyBankTxn, updateBankTxnDate, updateBankTxnRef, updateBankTxnBank, revertBankTxn, BankReconciliationRow, BankTxnAllocation } from '../../api/reconciliation';
 import { formatINR, formatDate } from '../../utils/formatters';
 import { scopeToSite, ReconciliationScope } from '../../utils/reconciliationScope';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
@@ -49,6 +50,10 @@ export default function BankReconciliation() {
   const [editingRefId, setEditingRefId] = useState<string | null>(null);
   const [draftRef, setDraftRef] = useState('');
   const [refError, setRefError] = useState<string | null>(null);
+  // Inline bank edit — same pattern.
+  const [editingBankId, setEditingBankId] = useState<string | null>(null);
+  const [draftBank, setDraftBank] = useState('');
+  const [bankError, setBankError] = useState<string | null>(null);
   // Whole-cheque reversal: the row awaiting confirmation + the typed reason.
   const [revertFor, setRevertFor] = useState<BankReconciliationRow | null>(null);
   const [revertReason, setRevertReason] = useState('');
@@ -129,6 +134,24 @@ export default function BankReconciliation() {
       load({ silent: true });
     } catch (err) {
       setRefError(err instanceof Error ? err.message : 'Save failed');
+    }
+    setSavingId(null);
+  }
+
+  // Save a corrected bank. The backend rewrites the bank on every linked
+  // payment, so re-fetch to keep the page in step.
+  async function saveBank(r: BankReconciliationRow) {
+    setBankError(null);
+    if (!draftBank) { setBankError('Select a bank'); return; }
+    if (draftBank === r.bank) { setEditingBankId(null); return; }
+    setSavingId(r.id);
+    try {
+      const res = await updateBankTxnBank(r.id, draftBank);
+      setRows(prev => prev.map(x => x.id === r.id ? { ...x, bank: res.bank } : x));
+      setEditingBankId(null);
+      load({ silent: true });
+    } catch (err) {
+      setBankError(err instanceof Error ? err.message : 'Save failed');
     }
     setSavingId(null);
   }
@@ -253,6 +276,58 @@ export default function BankReconciliation() {
           <div className="mt-1 text-[11px] text-red-600 max-w-[240px] whitespace-normal">{dateError}</div>
         )}
       </div>
+    );
+  }
+
+  // Bank name with an Edit link (HO only) and its popover. The caller supplies
+  // the `relative` wrapper, which must not clip overflow.
+  function renderBank(r: BankReconciliationRow): ReactNode {
+    if (!canEditDate) return r.bank ?? '—';
+    return (
+      <>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate" title={r.bank ?? undefined}>{r.bank ?? '—'}</span>
+          <button
+            type="button"
+            onClick={e => { e.stopPropagation(); setEditingBankId(r.id); setDraftBank(r.bank ?? ''); setBankError(null); }}
+            className="flex-shrink-0 text-xs text-blue-600 hover:underline"
+            title="Change the bank. Linked payments will follow"
+          >
+            Edit
+          </button>
+        </span>
+        {editingBankId === r.id && (
+          <div
+            // Keeps the whole popover visible on the last rows of the scrolling
+            // table, and again when an error message makes it taller.
+            ref={el => { el?.scrollIntoView({ block: 'nearest' }); }}
+            className="absolute right-0 sm:right-auto sm:left-2 top-full z-40 mt-1 w-56 whitespace-normal rounded-lg border border-gray-200 bg-white p-2 text-left shadow-lg"
+            onClick={e => e.stopPropagation()}
+            onKeyDown={e => { if (e.key === 'Escape') setEditingBankId(null); }}
+          >
+            <BankSelect
+              value={draftBank}
+              onChange={setDraftBank}
+              className="w-full rounded-md border border-gray-200 bg-white px-2 py-1 text-sm"
+            />
+            {r.allocation_count > 1 && (
+              <div className="mt-1 text-[11px] text-gray-500">Changes the bank on all {r.allocation_count} invoices paid by this transaction.</div>
+            )}
+            {bankError && <div className="mt-1 text-[11px] text-red-600">{bankError}</div>}
+            <div className="mt-2 flex justify-end gap-2">
+              <button type="button" onClick={() => setEditingBankId(null)} className="text-xs text-gray-500">Cancel</button>
+              <button
+                type="button"
+                onClick={() => saveBank(r)}
+                disabled={savingId === r.id}
+                className="rounded bg-[#1a3c5e] px-2 py-1 text-xs text-white disabled:opacity-50"
+              >
+                {savingId === r.id ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </div>
+        )}
+      </>
     );
   }
 
@@ -489,7 +564,9 @@ export default function BankReconciliation() {
                   {renderDateEditor(r)}
                 </div>
                 <CardField label="Payment Type" value={r.txn_type} />
-                <CardField label="Bank" value={r.bank ?? '—'} />
+                <div className="relative">
+                  <CardField label="Bank" value={renderBank(r)} />
+                </div>
                 <CardField label="Allocated" value={formatINR(r.scope.allocatedTotal)} />
                 <CardField
                   label="Balance"
@@ -620,7 +697,7 @@ export default function BankReconciliation() {
                         )}
                       </td>
                       <td className="px-4 py-3 text-gray-700 truncate">{vendorSummary(r.scope.allocations)}</td>
-                      <td className="px-4 py-3 text-gray-600 truncate">{r.bank ?? '—'}</td>
+                      <td className="px-4 py-3 text-gray-600 relative">{renderBank(r)}</td>
                       <td className="px-4 py-3 text-right font-medium text-gray-900">{renderTxnAmount(r)}</td>
                       <td className="px-4 py-3 text-right text-gray-700">{formatINR(r.scope.allocatedTotal)}</td>
                       <td className={`px-4 py-3 text-right font-medium ${r.tally_ok ? 'text-gray-400' : 'text-amber-600'}`}>{formatINR(r.balance)}</td>
