@@ -8,6 +8,13 @@ export interface CashflowRow {
 
 export type SettlementMode = 'online' | 'cheque' | 'cash' | 'petty_cash' | 'credit_note';
 
+/** One month's movement in or out of a running balance. */
+export interface CashflowMovement {
+  month: string;
+  kind: string;
+  total: number;
+}
+
 /** Which cashflow figure to list the payments for. */
 export interface CashflowDrill {
   /** Inclusive YYYY-MM range. */

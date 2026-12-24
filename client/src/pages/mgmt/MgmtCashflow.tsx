@@ -6,10 +6,11 @@ import { useAuth } from '../../hooks/useAuth';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
+import CashflowBalances from '../../components/shared/CashflowBalances';
 import CashflowAmount from '../../components/shared/CashflowAmount';
 import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
 import { useCashflowView } from '../../hooks/useCashflowView';
-import { CashflowDrill } from '../../types/cashflow';
+import { CashflowDrill, CashflowMovement } from '../../types/cashflow';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -23,6 +24,8 @@ interface CashflowResponse {
   expenditure: PivotRow[];
   cashflow: PivotRow[];
   cashflowByMode?: CashflowModeRow[];
+  creditNotes?: CashflowMovement[] | null;
+  pettyCash?: CashflowMovement[] | null;
 }
 
 export default function MgmtCashflow() {
@@ -85,8 +88,13 @@ export default function MgmtCashflow() {
 
   const months = useMemo(() => {
     const set = new Set(filteredRows.map(r => r.month));
+    // Months with only credit note / petty cash movement still need a column,
+    // otherwise the balances would jump with nothing on screen to explain it.
+    if (activeTab === 'cashflow') {
+      for (const r of [...(data.creditNotes ?? []), ...(data.pettyCash ?? [])]) set.add(r.month);
+    }
     return Array.from(set).sort();
-  }, [filteredRows]);
+  }, [filteredRows, activeTab, data.creditNotes, data.pettyCash]);
 
   const pivot = useMemo(() => {
     const map = new Map<string, Map<string, number>>();
@@ -169,6 +177,9 @@ export default function MgmtCashflow() {
 
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
             <CashflowModeSplit rows={data.cashflowByMode} months={months} monthLabel={monthLabel} onDrill={setDrill} />
+          )}
+          {activeTab === 'cashflow' && !isEmpty && (
+            <CashflowBalances creditNotes={data.creditNotes} pettyCash={data.pettyCash} months={months} monthLabel={monthLabel} />
           )}
 
           <div className="bg-white rounded-xl border border-gray-100 overflow-x-auto max-h-[70vh] overflow-y-auto relative

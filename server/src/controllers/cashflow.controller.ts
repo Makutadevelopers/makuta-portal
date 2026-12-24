@@ -1,7 +1,9 @@
 // cashflow.controller.ts
 // GET /api/cashflow?site=All&category=All&vendor= — ho + mgmt + project_manager
 // Returns expenditure (by invoice_date month), cashflow (by payment_date month)
-// and cashflowByMode (the same cashflow split by how it was settled)
+// and cashflowByMode (the same cashflow split by how it was settled), plus the
+// credit note and petty cash movements that make up their running balances.
+// Those two are null when they don't apply to the filters or the caller's role.
 //
 // GET /api/cashflow/payments?from=YYYY-MM&to=YYYY-MM&mode=&group= (+ the filters above)
 // Returns the individual payments behind one cashflow figure.
@@ -13,6 +15,8 @@ import {
   CashflowFilters,
   SETTLEMENT_MODES,
   getCashflowModeTotals,
+  getCreditNoteMovements,
+  getPettyCashMovements,
   getCashflowTotals,
   getExpenditureTotals,
   listCashflowPayments,
@@ -49,13 +53,20 @@ export async function getCashflow(req: Request, res: Response, next: NextFunctio
     const filters = readFilters(req, res);
     if (!filters) return;
 
-    const [expenditure, cashflow, cashflowByMode] = await Promise.all([
+    // Neither credit notes nor petty cash received has a category, and petty cash
+    // received has no vendor. The MD has no access to petty cash.
+    const noCategory = filters.category === 'All';
+    const showPettyCash = noCategory && !filters.vendor && req.user?.role !== 'mgmt';
+
+    const [expenditure, cashflow, cashflowByMode, creditNotes, pettyCash] = await Promise.all([
       getExpenditureTotals(filters),
       getCashflowTotals(filters),
       getCashflowModeTotals(filters),
+      noCategory ? getCreditNoteMovements(filters) : null,
+      showPettyCash ? getPettyCashMovements(filters) : null,
     ]);
 
-    res.json({ expenditure, cashflow, cashflowByMode });
+    res.json({ expenditure, cashflow, cashflowByMode, creditNotes, pettyCash });
   } catch (err) {
     next(err);
   }

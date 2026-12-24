@@ -4,10 +4,11 @@ import { apiFetch } from '../../api/client';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
+import CashflowBalances from '../../components/shared/CashflowBalances';
 import CashflowAmount from '../../components/shared/CashflowAmount';
 import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
 import { useCashflowView } from '../../hooks/useCashflowView';
-import { CashflowDrill } from '../../types/cashflow';
+import { CashflowDrill, CashflowMovement } from '../../types/cashflow';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -21,6 +22,8 @@ interface CashflowResponse {
   expenditure: PivotRow[];
   cashflow: PivotRow[];
   cashflowByMode?: CashflowModeRow[];
+  creditNotes?: CashflowMovement[] | null;
+  pettyCash?: CashflowMovement[] | null;
 }
 
 // Default to the latest 6 months — wider periods make the table hard to scan
@@ -83,8 +86,13 @@ export default function CashflowPage() {
 
   const months = useMemo(() => {
     const set = new Set(rows.map(r => r.month));
+    // Months with only credit note / petty cash movement still need a column,
+    // otherwise the balances would jump with nothing on screen to explain it.
+    if (activeTab === 'cashflow') {
+      for (const r of [...(data.creditNotes ?? []), ...(data.pettyCash ?? [])]) set.add(r.month);
+    }
     return Array.from(set).sort();
-  }, [rows]);
+  }, [rows, activeTab, data.creditNotes, data.pettyCash]);
 
   // The columns actually rendered: latest N months by default, all when the
   // user clicks "Show older". `months` is YYYY-MM ascending, so .slice(-N)
@@ -193,6 +201,9 @@ export default function CashflowPage() {
 
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
             <CashflowModeSplit rows={data.cashflowByMode} months={visibleMonths} monthLabel={monthLabel} onDrill={setDrill} />
+          )}
+          {activeTab === 'cashflow' && !isEmpty && (
+            <CashflowBalances creditNotes={data.creditNotes} pettyCash={data.pettyCash} months={visibleMonths} monthLabel={monthLabel} />
           )}
 
           {/* Pivot table.
