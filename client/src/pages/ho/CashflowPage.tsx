@@ -1,9 +1,13 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSites } from '../../hooks/useSites';
 import { apiFetch } from '../../api/client';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
+import CashflowAmount from '../../components/shared/CashflowAmount';
+import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
+import { useCashflowView } from '../../hooks/useCashflowView';
+import { CashflowDrill } from '../../types/cashflow';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -33,10 +37,13 @@ export default function CashflowPage() {
   const [allCategories, setAllCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const [activeTab, setActiveTab] = useState<'expenditure' | 'cashflow'>('expenditure');
-  const [fSite, setFSite] = useState('All');
-  const [fCategory, setFCategory] = useState('All');
-  const [showAllMonths, setShowAllMonths] = useState(false);
+  const { saved, saveView } = useCashflowView();
+  const [activeTab, setActiveTab] = useState<'expenditure' | 'cashflow'>(saved?.tab ?? 'expenditure');
+  const [fSite, setFSite] = useState(saved?.site ?? 'All');
+  const [fCategory, setFCategory] = useState(saved?.category ?? 'All');
+  // The cashflow figure whose payments are being listed, if any.
+  const [drill, setDrill] = useState<CashflowDrill | null>(saved?.drill ?? null);
+  const [showAllMonths, setShowAllMonths] = useState(saved?.showAllMonths ?? false);
   const { ref: stickyHeaderRef } = useStickyHeaderHeight();
 
   const drillByVendor = fCategory !== 'All';
@@ -60,6 +67,8 @@ export default function CashflowPage() {
       .then(setData)
       .finally(() => setLoading(false));
   }, [fSite, fCategory]);
+
+  const closeDrill = useCallback(() => setDrill(null), []);
 
   // Silent refresh on focus so figures reflect edits made elsewhere (no spinner).
   useReloadOnFocus(() => {
@@ -106,6 +115,10 @@ export default function CashflowPage() {
   // Totals computed over the visible columns so they sum to the on-screen Total.
   const totals = visibleMonths.map(m => cats.reduce((s, c) => s + (pivot.get(c)?.get(m) ?? 0), 0));
   const grandTotal = totals.reduce((s, v) => s + v, 0);
+  const allMonths = { from: visibleMonths[0], to: visibleMonths[visibleMonths.length - 1] };
+  // Only the Cashflow tab is made of payments; Expenditure figures stay plain text.
+  const drillInto = (target: CashflowDrill, value: number) =>
+    activeTab === 'cashflow' && value > 0 ? () => setDrill(target) : undefined;
   const isEmpty = cats.length === 0 || grandTotal === 0;
 
   return (
@@ -179,7 +192,7 @@ export default function CashflowPage() {
           )}
 
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
-            <CashflowModeSplit rows={data.cashflowByMode} months={visibleMonths} monthLabel={monthLabel} />
+            <CashflowModeSplit rows={data.cashflowByMode} months={visibleMonths} monthLabel={monthLabel} onDrill={setDrill} />
           )}
 
           {/* Pivot table.
@@ -226,12 +239,12 @@ export default function CashflowPage() {
                           const v = row.get(m) ?? 0;
                           return (
                             <td key={m} className="px-4 py-3 text-right text-gray-700 whitespace-nowrap border-t border-gray-50">
-                              {v > 0 ? formatINR(v) : '—'}
+                              {v > 0 ? <CashflowAmount onClick={drillInto({ from: m, to: m, group: c }, v)}>{formatINR(v)}</CashflowAmount> : '—'}
                             </td>
                           );
                         })}
                         <td className="px-4 pl-6 py-3 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-t border-gray-100">
-                          {formatINR(rowTotal)}
+                          <CashflowAmount onClick={drillInto({ ...allMonths, group: c }, rowTotal)}>{formatINR(rowTotal)}</CashflowAmount>
                         </td>
                       </tr>
                     );
@@ -246,11 +259,11 @@ export default function CashflowPage() {
                     </td>
                     {totals.map((t, i) => (
                       <td key={visibleMonths[i]} className="px-4 py-2.5 text-right font-semibold text-gray-900 sticky bottom-0 bg-gray-50 z-20 border-t-2 border-gray-200 whitespace-nowrap">
-                        {formatINR(t)}
+                        <CashflowAmount onClick={drillInto({ from: visibleMonths[i], to: visibleMonths[i] }, t)}>{formatINR(t)}</CashflowAmount>
                       </td>
                     ))}
                     <td className="px-4 pl-6 py-2.5 text-right font-bold text-gray-900 sticky bottom-0 right-0 bg-gray-50 z-30 border-l border-t-2 border-gray-200 whitespace-nowrap">
-                      {formatINR(grandTotal)}
+                      <CashflowAmount onClick={drillInto(allMonths, grandTotal)}>{formatINR(grandTotal)}</CashflowAmount>
                     </td>
                   </tr>
                 </tfoot>
@@ -266,6 +279,16 @@ export default function CashflowPage() {
             }
           </div>
         </>
+      )}
+
+      {drill && (
+        <CashflowPaymentsModal
+          drill={drill}
+          filters={{ site: fSite, category: fCategory }}
+          monthLabel={monthLabel}
+          onClose={closeDrill}
+          onLeave={() => saveView({ tab: activeTab, site: fSite, category: fCategory, showAllMonths, drill })}
+        />
       )}
     </AppShell>
   );

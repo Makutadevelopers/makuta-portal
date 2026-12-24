@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import AppShell from '../../components/layout/AppShell';
 import { useAuth } from '../../hooks/useAuth';
 import { useToast } from '../../context/ToastContext';
@@ -54,6 +55,13 @@ export default function PmInvoices() {
   }, [notify]);
 
   useEffect(() => { load(); }, [load]);
+
+  // ?view=<id> opens that invoice — used by the payment links on Cashflow.
+  const viewId = useSearchParams()[0].get('view');
+  useEffect(() => {
+    const inv = viewId ? invoices.find(i => i.id === viewId) : undefined;
+    if (inv) setSelected(inv);
+  }, [viewId, invoices]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

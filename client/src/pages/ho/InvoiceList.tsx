@@ -51,7 +51,10 @@ export default function InvoiceList() {
   const { invoices, loading, refresh, patchInvoice, removeInvoice } = useInvoices();
   const { withinTerms, overdue } = useAgingCalc();
   const { vendors } = useVendors();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  // ?view=<id> shows just that invoice — used by the payment links on Cashflow
+  // and Petty Cash. Cleared through its filter chip.
+  const viewId = searchParams.get('view');
 
   const [showForm, setShowForm] = useState(false);
   const [showBatchForm, setShowBatchForm] = useState(false);
@@ -135,6 +138,7 @@ export default function InvoiceList() {
     // They combine, so you can ask for e.g. "invoiced in Feb, paid in Apr".
     // The Sort dropdown only reorders rows — it never changes which show.
     const result = invoices.filter(i => {
+      if (viewId && i.id !== viewId) return false;
       if (fSite !== 'All' && i.site !== fSite) return false;
       if (fStatus !== 'All' && i.payment_status !== fStatus) return false;
       if (fPurpose !== 'All' && i.purpose !== fPurpose) return false;
@@ -191,7 +195,7 @@ export default function InvoiceList() {
       });
     }
     return result;
-  }, [invoices, fSite, fStatus, fPurpose, fMonth, fPaidMonth, fMissingInvNo, search, invMode, dateFrom, dateTo, sortBy]);
+  }, [invoices, viewId, fSite, fStatus, fPurpose, fMonth, fPaidMonth, fMissingInvNo, search, invMode, dateFrom, dateTo, sortBy]);
 
   // Only the first `visibleCount` rows are committed to the DOM; "Show more"
   // raises the window. Filtering/sorting/selection all still work over `filtered`.
@@ -311,6 +315,10 @@ export default function InvoiceList() {
     return `${names[parseInt(m, 10) - 1]} ${y}`;
   };
   const activeChips: { key: string; label: string; clear: () => void }[] = [];
+  const clearView = () => {
+    setSearchParams(prev => { prev.delete('view'); return prev; }, { replace: true });
+  };
+  if (viewId) activeChips.push({ key: 'view', label: 'Showing one invoice', clear: clearView });
   if (fSite !== 'All') activeChips.push({ key: 'site', label: `Site: ${fSite}`, clear: () => setFSite('All') });
   if (fStatus !== 'All') activeChips.push({ key: 'status', label: `Status: ${fStatus}`, clear: () => setFStatus('All') });
   if (fPurpose !== 'All') activeChips.push({ key: 'cat', label: `Category: ${fPurpose}`, clear: () => setFPurpose('All') });
@@ -320,6 +328,7 @@ export default function InvoiceList() {
   const clearAllFilters = () => {
     setFSite('All'); setFStatus('All'); setFPurpose('All');
     setFMonth(''); setDateFrom(''); setDateTo(''); setFPaidMonth('');
+    if (viewId) clearView();
   };
 
   // The row checkbox drives two flows: bulk actions (finalize/pay) AND
@@ -504,6 +513,8 @@ export default function InvoiceList() {
               // Otherwise fall back to the active filters / full table.
               if (selected.size > 0) {
                 params.set('ids', Array.from(selected).join(','));
+              } else if (viewId) {
+                params.set('ids', viewId);
               } else {
                 if (fSite !== 'All')    params.set('site', fSite);
                 if (fStatus !== 'All')  params.set('status', fStatus);
@@ -520,6 +531,7 @@ export default function InvoiceList() {
             }}
             selectedCount={selected.size}
             filterCount={
+              (viewId ? 1 : 0) +
               (fSite !== 'All' ? 1 : 0) +
               (fStatus !== 'All' ? 1 : 0) +
               (fPurpose !== 'All' ? 1 : 0) +

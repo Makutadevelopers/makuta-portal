@@ -1,5 +1,5 @@
-import { useState, useEffect, useMemo, Fragment, useCallback } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useState, useEffect, useMemo, Fragment, useCallback, useRef } from 'react';
+import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { getVendorDetail, VendorDetailResponse, VendorDetailInvoice } from '../../api/vendors';
 import { deleteInvoice } from '../../api/invoices';
 import { getVendorCreditBalance } from '../../api/creditNotes';
@@ -42,7 +42,10 @@ export default function VendorDetail() {
   const [fPaidMonth, setFPaidMonth] = useState<string>(''); // paid month, YYYY-MM
   const [siteFilter, setSiteFilter] = useState<string>('All');
   const [creditBalance, setCreditBalance] = useState<VendorCreditBalance | null>(null);
-  const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
+  // ?view=<invoice id> opens that invoice's payment details — used by the payment
+  // links on Cashflow.
+  const viewId = useSearchParams()[0].get('view');
+  const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(viewId);
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -144,6 +147,19 @@ export default function VendorDetail() {
   useEffect(() => {
     setVisibleCount(VENDOR_INVOICE_PAGE_SIZE);
   }, [statusFilter, orderType, invMode, fMonth, dateFrom, dateTo, fPaidMonth, siteFilter]);
+
+  // Bring the ?view invoice into the rendered window, then scroll to it once.
+  const scrolledToView = useRef(false);
+  useEffect(() => {
+    if (!viewId || !data || scrolledToView.current) return;
+    const idx = data.invoices.findIndex(i => i.id === viewId);
+    if (idx === -1) return;
+    scrolledToView.current = true;
+    setVisibleCount(c => Math.max(c, idx + 1));
+    requestAnimationFrame(() => {
+      document.querySelector(`[data-invoice-row="${viewId}"]`)?.scrollIntoView({ block: 'center' });
+    });
+  }, [viewId, data]);
 
   const anyFilterActive =
     statusFilter !== 'All' || orderType !== 'All' || siteFilter !== 'All' ||
@@ -860,7 +876,7 @@ export default function VendorDetail() {
                 const canExpand = hasFiles || hasPayments;
                 return (
                   <Fragment key={inv.id}>
-                    <tr className={`border-t border-gray-50 hover:bg-gray-50/50 ${selectedIds.has(inv.id) ? 'bg-blue-50/40' : ''}`}>
+                    <tr data-invoice-row={inv.id} className={`border-t border-gray-50 hover:bg-gray-50/50 ${selectedIds.has(inv.id) ? 'bg-blue-50/40' : ''}`}>
                       <td className="px-4 py-3 text-center">
                         <input
                           type="checkbox"

@@ -1,8 +1,8 @@
 // Cashflow total split by how it was settled: online, cheque, cash, petty cash and
 // credit note. Sits above the category table on the Cashflow (Payments) tab.
+import { CashflowDrill, SettlementMode } from '../../types/cashflow';
 import { formatINR } from '../../utils/formatters';
-
-type SettlementMode = 'online' | 'cheque' | 'cash' | 'petty_cash' | 'credit_note';
+import CashflowAmount from './CashflowAmount';
 
 export interface CashflowModeRow {
   month: string;
@@ -14,6 +14,7 @@ interface Props {
   rows: CashflowModeRow[];
   months: string[];
   monthLabel: (month: string) => string;
+  onDrill: (drill: CashflowDrill) => void;
 }
 
 const MODES: { key: SettlementMode; label: string; hint?: string }[] = [
@@ -24,7 +25,7 @@ const MODES: { key: SettlementMode; label: string; hint?: string }[] = [
   { key: 'credit_note', label: 'Credit Note' },
 ];
 
-export default function CashflowModeSplit({ rows, months, monthLabel }: Props) {
+export default function CashflowModeSplit({ rows, months, monthLabel, onDrill }: Props) {
   function amount(mode: SettlementMode, month: string): number {
     return rows.reduce(
       (sum, r) => (r.mode === mode && r.month === month ? sum + Number(r.total) : sum),
@@ -38,6 +39,7 @@ export default function CashflowModeSplit({ rows, months, monthLabel }: Props) {
   });
   const monthTotals = months.map((_, i) => lines.reduce((s, l) => s + l.values[i], 0));
   const grandTotal = monthTotals.reduce((s, v) => s + v, 0);
+  const allMonths = { from: months[0], to: months[months.length - 1] };
 
   return (
     <div className="bg-white rounded-xl border border-gray-100 overflow-x-auto mb-4">
@@ -66,11 +68,15 @@ export default function CashflowModeSplit({ rows, months, monthLabel }: Props) {
               </td>
               {l.values.map((v, i) => (
                 <td key={months[i]} className="px-4 py-2.5 text-right text-gray-700 whitespace-nowrap border-t border-gray-50">
-                  {v !== 0 ? formatINR(v) : '—'}
+                  {v !== 0
+                    ? <CashflowAmount onClick={() => onDrill({ from: months[i], to: months[i], mode: l.key })}>{formatINR(v)}</CashflowAmount>
+                    : '—'}
                 </td>
               ))}
               <td className="px-4 pl-6 py-2.5 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-t border-gray-100">
-                {formatINR(l.total)}
+                <CashflowAmount onClick={l.total !== 0 ? () => onDrill({ ...allMonths, mode: l.key }) : undefined}>
+                  {formatINR(l.total)}
+                </CashflowAmount>
               </td>
             </tr>
           ))}
@@ -82,11 +88,13 @@ export default function CashflowModeSplit({ rows, months, monthLabel }: Props) {
             </td>
             {monthTotals.map((t, i) => (
               <td key={months[i]} className="px-4 py-2.5 text-right font-semibold text-gray-900 bg-gray-50 border-t-2 border-gray-200 whitespace-nowrap">
-                {formatINR(t)}
+                <CashflowAmount onClick={t !== 0 ? () => onDrill({ from: months[i], to: months[i] }) : undefined}>
+                  {formatINR(t)}
+                </CashflowAmount>
               </td>
             ))}
             <td className="px-4 pl-6 py-2.5 text-right font-bold text-gray-900 sticky right-0 bg-gray-50 z-10 border-l border-t-2 border-gray-200 whitespace-nowrap">
-              {formatINR(grandTotal)}
+              <CashflowAmount onClick={() => onDrill(allMonths)}>{formatINR(grandTotal)}</CashflowAmount>
             </td>
           </tr>
         </tfoot>

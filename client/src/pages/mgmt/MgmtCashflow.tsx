@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSites } from '../../hooks/useSites';
 import { apiFetch } from '../../api/client';
 import { useVendors } from '../../hooks/useVendors';
@@ -6,6 +6,10 @@ import { useAuth } from '../../hooks/useAuth';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
+import CashflowAmount from '../../components/shared/CashflowAmount';
+import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
+import { useCashflowView } from '../../hooks/useCashflowView';
+import { CashflowDrill } from '../../types/cashflow';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -35,10 +39,13 @@ export default function MgmtCashflow() {
   const [loading, setLoading] = useState(true);
   const { vendors } = useVendors();
 
-  const [activeTab, setActiveTab] = useState<'expenditure' | 'cashflow'>('expenditure');
-  const [fSite, setFSite] = useState('All');
-  const [fCategory, setFCategory] = useState('All');
-  const [fVendor, setFVendor] = useState('');
+  const { saved, saveView } = useCashflowView();
+  const [activeTab, setActiveTab] = useState<'expenditure' | 'cashflow'>(saved?.tab ?? 'expenditure');
+  const [fSite, setFSite] = useState(saved?.site ?? 'All');
+  const [fCategory, setFCategory] = useState(saved?.category ?? 'All');
+  // The cashflow figure whose payments are being listed, if any.
+  const [drill, setDrill] = useState<CashflowDrill | null>(saved?.drill ?? null);
+  const [fVendor, setFVendor] = useState(saved?.vendor ?? '');
   const { ref: stickyHeaderRef } = useStickyHeaderHeight();
 
   const drillByVendor = fCategory !== 'All';
@@ -61,6 +68,8 @@ export default function MgmtCashflow() {
       .then(setData)
       .finally(() => setLoading(false));
   }, [fSite, fCategory, fVendor]);
+
+  const closeDrill = useCallback(() => setDrill(null), []);
 
   // Silent refresh on focus so figures reflect edits made elsewhere (no spinner).
   useReloadOnFocus(() => {
@@ -97,6 +106,10 @@ export default function MgmtCashflow() {
   const cats = Array.from(pivot.keys()).sort();
   const totals = months.map(m => cats.reduce((s, c) => s + (pivot.get(c)?.get(m) ?? 0), 0));
   const grandTotal = totals.reduce((s, v) => s + v, 0);
+  const allMonths = { from: months[0], to: months[months.length - 1] };
+  // Only the Cashflow tab is made of payments; Expenditure figures stay plain text.
+  const drillInto = (target: CashflowDrill, value: number) =>
+    activeTab === 'cashflow' && value > 0 ? () => setDrill(target) : undefined;
   const isEmpty = cats.length === 0 || grandTotal === 0;
 
   return (
@@ -155,7 +168,7 @@ export default function MgmtCashflow() {
           </div>
 
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
-            <CashflowModeSplit rows={data.cashflowByMode} months={months} monthLabel={monthLabel} />
+            <CashflowModeSplit rows={data.cashflowByMode} months={months} monthLabel={monthLabel} onDrill={setDrill} />
           )}
 
           <div className="bg-white rounded-xl border border-gray-100 overflow-x-auto max-h-[70vh] overflow-y-auto relative
@@ -187,9 +200,9 @@ export default function MgmtCashflow() {
                         <td className="px-4 py-3 font-medium text-gray-900 sticky left-0 bg-white z-10 whitespace-nowrap">{c}</td>
                         {months.map(m => {
                           const v = row.get(m) ?? 0;
-                          return <td key={m} className="px-4 py-3 text-right text-gray-700 whitespace-nowrap">{v > 0 ? formatINR(v) : '—'}</td>;
+                          return <td key={m} className="px-4 py-3 text-right text-gray-700 whitespace-nowrap">{v > 0 ? <CashflowAmount onClick={drillInto({ from: m, to: m, group: c }, v)}>{formatINR(v)}</CashflowAmount> : '—'}</td>;
                         })}
-                        <td className="px-4 pl-6 py-3 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-gray-100">{formatINR(rowTotal)}</td>
+                        <td className="px-4 pl-6 py-3 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-gray-100"><CashflowAmount onClick={drillInto({ ...allMonths, group: c }, rowTotal)}>{formatINR(rowTotal)}</CashflowAmount></td>
                       </tr>
                     );
                   })
@@ -200,9 +213,9 @@ export default function MgmtCashflow() {
                   <tr>
                     <td className="px-4 py-2.5 font-medium text-gray-900 sticky left-0 bg-gray-50 z-10">Total</td>
                     {totals.map((t, i) => (
-                      <td key={months[i]} className="px-4 py-2.5 text-right font-semibold text-gray-900 whitespace-nowrap">{formatINR(t)}</td>
+                      <td key={months[i]} className="px-4 py-2.5 text-right font-semibold text-gray-900 whitespace-nowrap"><CashflowAmount onClick={drillInto({ from: months[i], to: months[i] }, t)}>{formatINR(t)}</CashflowAmount></td>
                     ))}
-                    <td className="px-4 pl-6 py-2.5 text-right font-bold text-gray-900 whitespace-nowrap sticky right-0 bg-gray-50 z-10 border-l border-gray-200">{formatINR(grandTotal)}</td>
+                    <td className="px-4 pl-6 py-2.5 text-right font-bold text-gray-900 whitespace-nowrap sticky right-0 bg-gray-50 z-10 border-l border-gray-200"><CashflowAmount onClick={drillInto(allMonths, grandTotal)}>{formatINR(grandTotal)}</CashflowAmount></td>
                   </tr>
                 </tfoot>
               )}
@@ -215,6 +228,16 @@ export default function MgmtCashflow() {
             {fVendor && ` · ${fVendor}`}
           </div>
         </>
+      )}
+
+      {drill && (
+        <CashflowPaymentsModal
+          drill={drill}
+          filters={{ site: fSite, category: fCategory, vendor: fVendor }}
+          monthLabel={monthLabel}
+          onClose={closeDrill}
+          onLeave={() => saveView({ tab: activeTab, site: fSite, category: fCategory, vendor: fVendor, drill })}
+        />
       )}
     </AppShell>
   );

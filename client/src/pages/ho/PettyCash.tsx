@@ -3,7 +3,8 @@
 // site's tile to drill into that site's full activity (disbursements +
 // expenses), with a month/range filter and inline edit/delete.
 
-import { useEffect, useMemo, useState, useCallback, FormEvent } from 'react';
+import { useEffect, useMemo, useState, useCallback, useRef, FormEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useSites } from '../../hooks/useSites';
 import AppShell from '../../components/layout/AppShell';
 import ExportButton from '../../components/shared/ExportButton';
@@ -61,7 +62,16 @@ export default function PettyCash() {
   const [submitting, setSubmitting] = useState(false);
 
   // Site drilldown
-  const [drilldownSite, setDrilldownSite] = useState<string | null>(null);
+  // ?site=<name>&entry=<expense id> opens that site on that entry — used by the
+  // payment links on Cashflow.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [drilldownSite, setDrilldownSite] = useState<string | null>(searchParams.get('site'));
+  const linkedEntryId = searchParams.get('entry');
+
+  function closeDrilldown() {
+    setDrilldownSite(null);
+    setSearchParams({}, { replace: true });
+  }
 
   async function refresh(opts?: { background?: boolean }) {
     if (!opts?.background) setLoading(true);
@@ -263,15 +273,17 @@ export default function PettyCash() {
       )}
 
       {drilldownSite && (
-        <SiteDrilldownModal site={drilldownSite} canEditDisbursements onClose={() => setDrilldownSite(null)} onChanged={refresh} />
+        <SiteDrilldownModal site={drilldownSite} canEditDisbursements highlightId={linkedEntryId} onClose={closeDrilldown} onChanged={refresh} />
       )}
     </AppShell>
   );
 }
 
-function SiteDrilldownModal({ site, canEditDisbursements, onClose, onChanged }: {
+function SiteDrilldownModal({ site, canEditDisbursements, highlightId, onClose, onChanged }: {
   site: string;
   canEditDisbursements: boolean;
+  /** Entry to scroll to and mark when the drilldown opens. */
+  highlightId?: string | null;
   onClose: () => void;
   onChanged?: () => void;
 }) {
@@ -297,6 +309,11 @@ function SiteDrilldownModal({ site, canEditDisbursements, onClose, onChanged }: 
   }, [site, notify]);
 
   useEffect(() => { load(); }, [load]);
+
+  const highlightRef = useRef<HTMLTableRowElement>(null);
+  useEffect(() => {
+    if (!loading) highlightRef.current?.scrollIntoView({ block: 'center' });
+  }, [loading]);
 
   function handleChanged() {
     load();
@@ -342,14 +359,23 @@ function SiteDrilldownModal({ site, canEditDisbursements, onClose, onChanged }: 
               <tbody>
                 {activity.map(a => {
                   const canEdit = a.type === 'out' || canEditDisbursements;
+                  const highlighted = a.row.id === highlightId;
                   return (
-                    <tr key={`${a.type}-${a.row.id}`} className="border-t border-gray-50 hover:bg-gray-50/50">
+                    <tr key={`${a.type}-${a.row.id}`} ref={highlighted ? highlightRef : undefined}
+                      className={`border-t border-gray-50 ${highlighted ? 'bg-amber-50' : 'hover:bg-gray-50/50'}`}>
                       <td className="px-4 py-3 whitespace-nowrap">{formatDate(a.date)}</td>
                       <td className="px-4 py-3 text-gray-700">
                         {a.type === 'in'
                           ? `Received via ${a.row.mode}${a.row.reference ? ` — ${a.row.reference}` : ''}`
                           : a.row.purpose}
-                        {a.type === 'out' && a.row.invoice_no && <span className="text-gray-400"> · Inv #{a.row.invoice_no}</span>}
+                        {a.type === 'out' && a.row.invoice_id && (
+                          <>
+                            <span className="text-gray-400"> · </span>
+                            <Link to={`/invoices?view=${a.row.invoice_id}`} className="text-blue-600 hover:underline">
+                              {a.row.invoice_no ? `Inv #${a.row.invoice_no}` : 'Invoice'}
+                            </Link>
+                          </>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-gray-500">{a.type === 'in' ? (a.row.given_by_name ?? '—') : (a.row.recorded_by_name ?? '—')}</td>
                       <td className="px-4 py-3 text-right font-medium text-green-700">
