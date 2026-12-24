@@ -6,6 +6,7 @@ import { getCashflowPayments } from '../../api/cashflow';
 import { useAuth } from '../../hooks/useAuth';
 import { CashflowDrill, CashflowFilters, CashflowPayment, SettlementMode } from '../../types/cashflow';
 import { Role } from '../../types/user';
+import { CashflowExtra, extraTotal } from '../../utils/cashflow';
 import { formatDate, formatINR } from '../../utils/formatters';
 
 const PAGE_SIZE = 200;
@@ -21,6 +22,8 @@ export const MODE_LABELS: Record<SettlementMode, string> = {
 interface Props {
   drill: CashflowDrill;
   filters: CashflowFilters;
+  /** Counted in the total but without a payment to list. */
+  extras: CashflowExtra[];
   monthLabel: (month: string) => string;
   onClose: () => void;
   /** Runs just before leaving for an invoice or petty cash entry. */
@@ -47,7 +50,7 @@ function paidBy(p: CashflowPayment): string {
   return p.mode === 'online' ? (p.payment_type ?? MODE_LABELS.online) : MODE_LABELS[p.mode];
 }
 
-export default function CashflowPaymentsModal({ drill, filters, monthLabel, onClose, onLeave }: Props) {
+export default function CashflowPaymentsModal({ drill, filters, extras, monthLabel, onClose, onLeave }: Props) {
   const { user } = useAuth();
   const [payments, setPayments] = useState<CashflowPayment[] | null>(null);
   const [error, setError] = useState('');
@@ -78,6 +81,13 @@ export default function CashflowPaymentsModal({ drill, filters, monthLabel, onCl
   const scope = [site !== 'All' && site, category !== 'All' && category, vendor].filter(Boolean).join(' · ');
   const total = (payments ?? []).reduce((sum, p) => sum + Number(p.amount), 0);
 
+  // The overall total also counts money with no payment behind it; spell it out so
+  // the list still explains the figure that was clicked.
+  const extraParts = drill.mode || drill.group !== undefined
+    ? []
+    : extras.map(e => ({ label: e.label, amount: extraTotal(e, drill.from, drill.to) })).filter(e => e.amount !== 0);
+  const fullTotal = extraParts.reduce((sum, e) => sum + e.amount, total);
+
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={onClose}>
       <div role="dialog" aria-modal="true" aria-label={title}
@@ -90,6 +100,11 @@ export default function CashflowPaymentsModal({ drill, filters, monthLabel, onCl
               {payments && scope && ' · '}
               {scope}
             </div>
+            {payments && extraParts.length > 0 && (
+              <div className="text-xs text-gray-500 mt-0.5">
+                {extraParts.map(e => `${e.label} ${formatINR(e.amount)}`).join(' · ')} · Cashflow total {formatINR(fullTotal)}
+              </div>
+            )}
           </div>
           <button onClick={onClose} aria-label="Close" className="text-gray-400 hover:text-gray-600 text-2xl leading-none px-1">&times;</button>
         </div>

@@ -4,12 +4,13 @@ import { apiFetch } from '../../api/client';
 import { useVendors } from '../../hooks/useVendors';
 import { useAuth } from '../../hooks/useAuth';
 import { formatINR } from '../../utils/formatters';
+import { cashflowExtras } from '../../utils/cashflow';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
 import CashflowAmount from '../../components/shared/CashflowAmount';
 import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
 import { useCashflowView } from '../../hooks/useCashflowView';
-import { CashflowDrill, CashflowMovement } from '../../types/cashflow';
+import { CashflowDrill, MonthAmount } from '../../types/cashflow';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -23,8 +24,8 @@ interface CashflowResponse {
   expenditure: PivotRow[];
   cashflow: PivotRow[];
   cashflowByMode?: CashflowModeRow[];
-  creditNotes?: CashflowMovement[] | null;
-  pettyCash?: CashflowMovement[] | null;
+  creditNotesUnallocated?: MonthAmount[] | null;
+  pettyCashReceived?: MonthAmount[] | null;
 }
 
 export default function MgmtCashflow() {
@@ -85,15 +86,14 @@ export default function MgmtCashflow() {
 
   const filteredRows = activeTab === 'expenditure' ? data.expenditure : data.cashflow;
 
+  // Credit notes and petty cash that count in the total without an invoice.
+  const extras = useMemo(() => (activeTab === 'cashflow' ? cashflowExtras(data) : []), [activeTab, data]);
+
   const months = useMemo(() => {
     const set = new Set(filteredRows.map(r => r.month));
-    // Months with only credit note / petty cash movement still need a column,
-    // otherwise the balances would jump with nothing on screen to explain it.
-    if (activeTab === 'cashflow') {
-      for (const r of [...(data.creditNotes ?? []), ...(data.pettyCash ?? [])]) set.add(r.month);
-    }
+    for (const e of extras) for (const m of e.byMonth.keys()) set.add(m);
     return Array.from(set).sort();
-  }, [filteredRows, activeTab, data.creditNotes, data.pettyCash]);
+  }, [filteredRows, extras]);
 
   const pivot = useMemo(() => {
     const map = new Map<string, Map<string, number>>();
@@ -101,8 +101,9 @@ export default function MgmtCashflow() {
       if (!map.has(r.purpose)) map.set(r.purpose, new Map());
       map.get(r.purpose)!.set(r.month, (map.get(r.purpose)!.get(r.month) ?? 0) + Number(r.total));
     }
+    for (const e of extras) map.set(e.label, e.byMonth);
     return map;
-  }, [filteredRows]);
+  }, [filteredRows, extras]);
 
   function monthLabel(ym: string): string {
     const [y, m] = ym.split('-');
@@ -110,7 +111,9 @@ export default function MgmtCashflow() {
     return `${names[parseInt(m, 10) - 1]} ${y.slice(2)}`;
   }
 
-  const cats = Array.from(pivot.keys()).sort();
+  // Rows without an invoice go last, after the real categories.
+  const extraLabels = extras.map(e => e.label);
+  const cats = [...Array.from(pivot.keys()).filter(c => !extraLabels.includes(c)).sort(), ...extraLabels];
   const totals = months.map(m => cats.reduce((s, c) => s + (pivot.get(c)?.get(m) ?? 0), 0));
   const grandTotal = totals.reduce((s, v) => s + v, 0);
   const allMonths = { from: months[0], to: months[months.length - 1] };
@@ -177,8 +180,7 @@ export default function MgmtCashflow() {
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
             <CashflowModeSplit
               rows={data.cashflowByMode}
-              creditNotes={data.creditNotes}
-              pettyCash={data.pettyCash}
+              extras={extras}
               months={months}
               monthLabel={monthLabel}
               onDrill={setDrill}
@@ -214,9 +216,9 @@ export default function MgmtCashflow() {
                         <td className="px-4 py-3 font-medium text-gray-900 sticky left-0 bg-white z-10 whitespace-nowrap">{c}</td>
                         {months.map(m => {
                           const v = row.get(m) ?? 0;
-                          return <td key={m} className="px-4 py-3 text-right text-gray-700 whitespace-nowrap">{v > 0 ? <CashflowAmount onClick={drillInto({ from: m, to: m, group: c }, v)}>{formatINR(v)}</CashflowAmount> : '—'}</td>;
+                          return <td key={m} className="px-4 py-3 text-right text-gray-700 whitespace-nowrap">{v !== 0 ? <CashflowAmount onClick={extraLabels.includes(c) ? undefined : drillInto({ from: m, to: m, group: c }, v)}>{formatINR(v)}</CashflowAmount> : '—'}</td>;
                         })}
-                        <td className="px-4 pl-6 py-3 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-gray-100"><CashflowAmount onClick={drillInto({ ...allMonths, group: c }, rowTotal)}>{formatINR(rowTotal)}</CashflowAmount></td>
+                        <td className="px-4 pl-6 py-3 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-gray-100"><CashflowAmount onClick={extraLabels.includes(c) ? undefined : drillInto({ ...allMonths, group: c }, rowTotal)}>{formatINR(rowTotal)}</CashflowAmount></td>
                       </tr>
                     );
                   })
@@ -248,6 +250,7 @@ export default function MgmtCashflow() {
         <CashflowPaymentsModal
           drill={drill}
           filters={{ site: fSite, category: fCategory, vendor: fVendor }}
+          extras={extras}
           monthLabel={monthLabel}
           onClose={closeDrill}
           onLeave={() => saveView({ tab: activeTab, site: fSite, category: fCategory, vendor: fVendor, drill })}

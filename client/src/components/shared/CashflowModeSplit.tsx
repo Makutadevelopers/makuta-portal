@@ -1,9 +1,9 @@
 // Cashflow total split by how it was settled: online, cheque, cash, petty cash and
 // credit note. Sits above the category table on the Cashflow (Payments) tab.
-//
-// Petty cash and credit note amounts also carry a small breakdown inside the cell:
-// what came in and what is still left. Only the main amount counts in the total.
-import { CashflowDrill, CashflowMovement, SettlementMode } from '../../types/cashflow';
+// Credit notes and petty cash count in full, with their two parts shown inside
+// the amount; only the part that settled invoices has payments to open.
+import { CashflowDrill, SettlementMode } from '../../types/cashflow';
+import { CashflowExtra, extraTotal } from '../../utils/cashflow';
 import { formatINR } from '../../utils/formatters';
 import CashflowAmount from './CashflowAmount';
 
@@ -15,9 +15,8 @@ export interface CashflowModeRow {
 
 interface Props {
   rows: CashflowModeRow[];
-  /** Null when they don't apply to the current filters or role. */
-  creditNotes?: CashflowMovement[] | null;
-  pettyCash?: CashflowMovement[] | null;
+  /** Credit notes and petty cash that count in the total without an invoice. */
+  extras: CashflowExtra[];
   months: string[];
   monthLabel: (month: string) => string;
   onDrill: (drill: CashflowDrill) => void;
@@ -27,37 +26,17 @@ const MODES: { key: SettlementMode; label: string; hint?: string }[] = [
   { key: 'online', label: 'Online', hint: 'NEFT, RTGS, IMPS, UPI' },
   { key: 'cheque', label: 'Cheque' },
   { key: 'cash', label: 'Cash' },
-  { key: 'petty_cash', label: 'Petty Cash', hint: 'paid against bills' },
-  { key: 'credit_note', label: 'Credit Note', hint: 'allocated to invoices' },
+  { key: 'petty_cash', label: 'Petty Cash', hint: 'total received' },
+  { key: 'credit_note', label: 'Credit Note', hint: 'total' },
 ];
 
-function sumOf(movements: CashflowMovement[], kind: string, from: string, to: string): number {
-  return movements.reduce(
-    (s, r) => (r.kind === kind && r.month >= from && r.month <= to ? s + Number(r.total) : s),
-    0,
-  );
-}
+// What the two parts of a full amount are called: settled invoices, and the rest.
+const PART_LABELS: Partial<Record<SettlementMode, [string, string]>> = {
+  petty_cash: ['Paid', 'Balance'],
+  credit_note: ['Allocated', 'Unallocated'],
+};
 
-/** What is left at the end of `to`, counting everything since the beginning. */
-function balanceAt(movements: CashflowMovement[], to: string): number {
-  return movements.reduce(
-    (s, r) => (r.month <= to ? s + (r.kind === 'received' ? 1 : -1) * Number(r.total) : s),
-    0,
-  );
-}
-
-// Balance and Unallocated are running figures, so they show even when zero.
-function Breakdown({ items }: { items: [label: string, value: number][] }) {
-  return (
-    <div className="mt-1 space-y-0.5 text-[11px] font-normal text-gray-500">
-      {items.filter(([label, value]) => value !== 0 || label === 'Balance' || label === 'Unallocated').map(([label, value]) => (
-        <div key={label}>{label} {formatINR(value)}</div>
-      ))}
-    </div>
-  );
-}
-
-export default function CashflowModeSplit({ rows, creditNotes, pettyCash, months, monthLabel, onDrill }: Props) {
+export default function CashflowModeSplit({ rows, extras, months, monthLabel, onDrill }: Props) {
   function amount(mode: SettlementMode, month: string): number {
     return rows.reduce(
       (sum, r) => (r.mode === mode && r.month === month ? sum + Number(r.total) : sum),
@@ -65,30 +44,37 @@ export default function CashflowModeSplit({ rows, creditNotes, pettyCash, months
     );
   }
 
-  function breakdown(mode: SettlementMode, from: string, to: string) {
-    if (mode === 'credit_note' && creditNotes?.length) {
-      return (
-        <Breakdown items={[
-          ['Total', sumOf(creditNotes, 'received', from, to)],
-          ['Unallocated', balanceAt(creditNotes, to)],
-        ]} />
-      );
-    }
-    if (mode === 'petty_cash' && pettyCash?.length) {
-      return (
-        <Breakdown items={[
-          ['Received', sumOf(pettyCash, 'received', from, to)],
-          ['Other exp.', sumOf(pettyCash, 'other', from, to)],
-          ['Balance', balanceAt(pettyCash, to)],
-        ]} />
-      );
-    }
-    return null;
+  // One amount: plain when it is all payments, or with its two parts underneath.
+  function cell(mode: SettlementMode, range: { from: string; to: string }, total: number, settled: number, rest: number, hasParts: boolean) {
+    const open = settled !== 0 ? () => onDrill({ ...range, mode }) : undefined;
+    if (!hasParts) return total !== 0 ? <CashflowAmount onClick={open}>{formatINR(total)}</CashflowAmount> : '—';
+    const [settledLabel, restLabel] = PART_LABELS[mode] ?? ['', ''];
+    return (
+      <>
+        {total !== 0 ? formatINR(total) : '—'}
+        {(settled !== 0 || rest !== 0) && (
+          <div className="mt-1 space-y-0.5 text-[11px] font-normal text-gray-500">
+            <div><CashflowAmount onClick={open}>{settledLabel} {formatINR(settled)}</CashflowAmount></div>
+            <div>{restLabel} {formatINR(rest)}</div>
+          </div>
+        )}
+      </>
+    );
   }
 
   const lines = MODES.map(m => {
-    const values = months.map(month => amount(m.key, month));
-    return { ...m, values, total: values.reduce((s, v) => s + v, 0) };
+    const extra = extras.find(e => e.mode === m.key);
+    const settled = months.map(month => amount(m.key, month));
+    const rest = months.map(month => (extra ? extraTotal(extra, month, month) : 0));
+    const values = settled.map((v, i) => v + rest[i]);
+    const sum = (list: number[]) => list.reduce((s, v) => s + v, 0);
+    return {
+      ...m,
+      hint: m.key in PART_LABELS && !extra ? undefined : m.hint,
+      hasParts: !!extra,
+      settled, rest, values,
+      settledTotal: sum(settled), restTotal: sum(rest), total: sum(values),
+    };
   });
   const monthTotals = months.map((_, i) => lines.reduce((s, l) => s + l.values[i], 0));
   const grandTotal = monthTotals.reduce((s, v) => s + v, 0);
@@ -121,17 +107,11 @@ export default function CashflowModeSplit({ rows, creditNotes, pettyCash, months
               </td>
               {l.values.map((v, i) => (
                 <td key={months[i]} className="px-4 py-2.5 text-right text-gray-700 whitespace-nowrap border-t border-gray-50">
-                  {v !== 0
-                    ? <CashflowAmount onClick={() => onDrill({ from: months[i], to: months[i], mode: l.key })}>{formatINR(v)}</CashflowAmount>
-                    : '—'}
-                  {breakdown(l.key, months[i], months[i])}
+                  {cell(l.key, { from: months[i], to: months[i] }, v, l.settled[i], l.rest[i], l.hasParts)}
                 </td>
               ))}
               <td className="px-4 pl-6 py-2.5 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-t border-gray-100">
-                <CashflowAmount onClick={l.total !== 0 ? () => onDrill({ ...allMonths, mode: l.key }) : undefined}>
-                  {formatINR(l.total)}
-                </CashflowAmount>
-                {breakdown(l.key, allMonths.from, allMonths.to)}
+                {cell(l.key, allMonths, l.total, l.settledTotal, l.restTotal, l.hasParts)}
               </td>
             </tr>
           ))}
