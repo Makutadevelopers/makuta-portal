@@ -2910,6 +2910,12 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
     return Number(inv.base_amount ?? inv.invoice_amount);
   }
 
+  // True when the invoice carries no GST breakup, so its "basic value" is just
+  // the full invoice amount and TDS would be taken on any GST inside it.
+  function lacksGstSplit(inv: Invoice): boolean {
+    return tdsBaseFor(inv) >= Number(inv.invoice_amount);
+  }
+
   function tdsAmountFor(inv: Invoice): number {
     const pct = Math.max(0, Math.min(10, Number(tdsPcts[inv.id]) || 0));
     return Math.round(tdsBaseFor(inv) * pct) / 100;
@@ -2919,7 +2925,7 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
   // the single-payment path. Extra cash to the vendor; settles nothing.
   function gstAddedAmountFor(inv: Invoice): number {
     const pct = Math.max(0, Math.min(28, Number(gstAddedPcts[inv.id]) || 0));
-    return Math.round((tdsBaseFor(inv) - tdsAmountFor(inv)) * pct) / 100;
+    return Math.round(tdsBaseFor(inv) * pct) / 100;
   }
 
   // Total withheld (no cash) for an invoice — cash + this must fit the balance.
@@ -3111,7 +3117,13 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
                           placeholder="0"
                           className="w-16 px-2 py-1 border border-gray-200 rounded-md text-sm text-right" />
                         {tds > 0 && (
-                          <div className="text-[11px] text-amber-700 mt-0.5" title="TDS withheld on base amount">−{formatINR(tds)}</div>
+                          <div className="text-[11px] text-amber-700 mt-0.5" title="TDS withheld on base amount">
+                            −{formatINR(tds)}
+                            <div className="text-gray-500">on {formatINR(tdsBaseFor(inv))} basic</div>
+                            {lacksGstSplit(inv) && (
+                              <div className="text-red-600" title="This invoice was saved without a GST breakup, so TDS is on the full amount. If the amount includes GST, edit the invoice and enter its basic value and GST %.">No GST split</div>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="px-3 py-2 text-right">
