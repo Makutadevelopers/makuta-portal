@@ -5,6 +5,7 @@ import { useVendors } from '../../hooks/useVendors';
 import { useAuth } from '../../hooks/useAuth';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
+import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -17,6 +18,7 @@ interface PivotRow {
 interface CashflowResponse {
   expenditure: PivotRow[];
   cashflow: PivotRow[];
+  cashflowByMode?: CashflowModeRow[];
 }
 
 export default function MgmtCashflow() {
@@ -151,6 +153,10 @@ export default function MgmtCashflow() {
               Cashflow (Payments)
             </button>
           </div>
+
+          {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
+            <CashflowModeSplit rows={data.cashflowByMode} months={months} monthLabel={monthLabel} />
+          )}
 
           <div className="bg-white rounded-xl border border-gray-100 overflow-x-auto max-h-[70vh] overflow-y-auto relative
             [&_th:first-child]:shadow-[2px_0_4px_-2px_rgba(0,0,0,0.1)] [&_td:first-child]:shadow-[2px_0_4px_-2px_rgba(0,0,0,0.1)]

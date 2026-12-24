@@ -1,6 +1,7 @@
 // cashflow.controller.ts
 // GET /api/cashflow?site=All&category=All&vendor= — ho + mgmt only
-// Returns expenditure (by invoice_date month) and cashflow (by payment_date month)
+// Returns expenditure (by invoice_date month), cashflow (by payment_date month)
+// and cashflowByMode (the same cashflow split by how it was settled)
 
 import { Request, Response, NextFunction } from 'express';
 import { query } from '../db/query';
@@ -9,6 +10,14 @@ import { scopedSites } from '../middleware/auth';
 interface PivotRow {
   month: string;
   purpose: string;
+  total: number;
+}
+
+type SettlementMode = 'online' | 'cash' | 'petty_cash' | 'credit_note';
+
+interface ModeRow {
+  month: string;
+  mode: SettlementMode;
   total: number;
 }
 
@@ -95,13 +104,19 @@ export async function getCashflow(req: Request, res: Response, next: NextFunctio
     // the credit) stands in for it.
     const rawLabelExpr = byVendor ? 'COALESCE(v.name, i.vendor_name)' : 'i.purpose';
     const outerLabelExpr = byVendor ? 'MAX(raw_label)' : 'grp';
-    const cashflow = await query<PivotRow>(
-      `SELECT month, ${outerLabelExpr} AS purpose, SUM(amount) AS total
-       FROM (
+    // Everything that isn't cash or petty cash moved through the bank (cheque,
+    // NEFT, RTGS, IMPS, UPI), so 'online' is the catch-all. That guarantees the
+    // four modes always add up to the cashflow total.
+    const settlements = `
          SELECT
            TO_CHAR(COALESCE(p.payment_month, p.payment_date), 'YYYY-MM') AS month,
            ${groupExpr} AS grp,
            ${rawLabelExpr} AS raw_label,
+           CASE LOWER(TRIM(p.payment_type))
+             WHEN 'cash' THEN 'cash'
+             WHEN 'petty_cash' THEN 'petty_cash'
+             ELSE 'online'
+           END AS mode,
            p.amount AS amount
          FROM payments p
          JOIN invoices i ON i.id = p.invoice_id
@@ -112,18 +127,31 @@ export async function getCashflow(req: Request, res: Response, next: NextFunctio
            TO_CHAR(cna.allocated_at, 'YYYY-MM') AS month,
            ${groupExpr} AS grp,
            ${rawLabelExpr} AS raw_label,
+           'credit_note' AS mode,
            cna.allocated_amount AS amount
          FROM credit_note_allocations cna
          JOIN invoices i ON i.id = cna.invoice_id
          ${vendorJoin}
-         ${whereClause}
-       ) combined
-       GROUP BY month, grp
-       ORDER BY month, purpose`,
-      params
-    );
+         ${whereClause}`;
 
-    res.json({ expenditure, cashflow });
+    const [cashflow, cashflowByMode] = await Promise.all([
+      query<PivotRow>(
+        `SELECT month, ${outerLabelExpr} AS purpose, SUM(amount) AS total
+         FROM (${settlements}) combined
+         GROUP BY month, grp
+         ORDER BY month, purpose`,
+        params
+      ),
+      query<ModeRow>(
+        `SELECT month, mode, SUM(amount) AS total
+         FROM (${settlements}) combined
+         GROUP BY month, mode
+         ORDER BY month, mode`,
+        params
+      ),
+    ]);
+
+    res.json({ expenditure, cashflow, cashflowByMode });
   } catch (err) {
     next(err);
   }
