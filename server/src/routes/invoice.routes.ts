@@ -5,6 +5,7 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/rbac';
+import { requireAuditTools } from '../middleware/auditTools';
 import {
   getInvoices,
   getInvoiceById,
@@ -43,8 +44,8 @@ router.post('/', requireRole(['ho', 'site']), createInvoice);
 router.post('/batch', requireRole(['ho']), createInvoiceBatch);
 router.post('/bulk-finalize', requireRole(['ho']), bulkPushInvoices);
 router.post('/bulk-delete', requireRole(['ho']), bulkDeleteInvoices);
-router.post('/bulk-revert-payments/preview', requireRole(['ho']), previewBulkRevertPayments);
-router.post('/bulk-revert-payments', requireRole(['ho']), bulkRevertPayments);
+router.post('/bulk-revert-payments/preview', requireAuditTools, previewBulkRevertPayments);
+router.post('/bulk-revert-payments', requireAuditTools, bulkRevertPayments);
 router.post('/recompute-statuses', requireRole(['ho']), recomputeAllStatuses);
 router.patch('/:id', requireRole(['ho', 'site']), updateInvoice);
 router.post('/:id/push', requireRole(['ho']), pushInvoice);

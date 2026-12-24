@@ -34,8 +34,20 @@ invoices. Head Office processes payments. MD views executive dashboards.
 - Overdue = today > due_date AND balance > 0
 - All server responses must filter data by role — never trust client role claims
 
+## Audit-login tools (since 2026-12-24)
+- Some HO tools are for ONE login only, the Audit user G.Anjan Kumar, not for
+  the whole `ho` role: draft payments, bulk Mark as Not Paid, bank edit,
+  "Includes GST %" in Bulk Pay, reconciliation amounts that follow the project
+  filter, and the cashflow split / payment list / full credit note and petty
+  cash total.
+- Gate with `requireAuditTools` / `hasAuditTools` (`middleware/auditTools.ts`)
+  on the server and `client/src/utils/auditTools.ts` in the UI.
+- Everyone else keeps the earlier screens and figures, so the Cashflow total
+  differs between logins on purpose. The draft double-payment block still
+  applies to every login.
+
 ## Draft payments (migration 058)
-- HO can save a cheque / transfer as a draft (single payment or Bulk Pay) and
+- The Audit login can save a cheque / transfer as a draft (single payment or Bulk Pay) and
   submit it from Bank Reconciliation once it is on the bank statement.
 - Drafts live in `payment_drafts` / `payment_draft_lines`, never in `payments`,
   so status, balance, aging, cashflow and exports ignore them.

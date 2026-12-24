@@ -42,6 +42,8 @@ async function login(email: string, password: string): Promise<string> {
 
 // Shared tokens and IDs across tests in this file
 let hoToken = '';
+// G.Anjan Kumar, the only login with the audit tools (middleware/auditTools.ts).
+let auditToken = '';
 let mdToken = '';
 let siteToken = '';
 const createdInvoiceIds: string[] = [];
@@ -59,6 +61,7 @@ beforeAll(async () => {
     return;
   }
   hoToken = await login('rajesh@makuta.in', 'ho123');
+  auditToken = await login('anjan@makuta.in', 'au123');
   mdToken = await login('arun@makuta.in', 'md123');
   siteToken = await login('suresh@makuta.in', 'nv123');
 });
@@ -226,7 +229,7 @@ describe('HO — payments: partial, full, overpayment block (scenarios 5, 6)', (
   });
 });
 
-describe('HO — draft payments submitted after bank confirmation', () => {
+describe('Audit login — draft payments submitted after bank confirmation', () => {
   const vendorName = `Draft ${tag} Vendor`;
   const ref = `${tag}-UTR`;
   let a = '';
@@ -236,7 +239,7 @@ describe('HO — draft payments submitted after bank confirmation', () => {
 
   async function newInvoice(no: string, amount: number): Promise<string> {
     if (!vendorId) {
-      const v = await api('POST', '/api/vendors', { name: vendorName, payment_terms: 30, category: 'Steel' }, hoToken);
+      const v = await api('POST', '/api/vendors', { name: vendorName, payment_terms: 30, category: 'Steel' }, auditToken);
       expect(v.status).toBe(201);
       vendorId = v.body.id;
       createdVendorIds.push(vendorId);
@@ -244,16 +247,16 @@ describe('HO — draft payments submitted after bank confirmation', () => {
     const { status, body } = await api('POST', '/api/invoices', {
       month: '2026-04-01', invoice_date: '2026-04-01', vendor_id: vendorId, vendor_name: vendorName, invoice_no: `${tag}-${no}`,
       purpose: 'Steel', site: 'Nirvana', invoice_amount: amount, base_amount: amount,
-    }, hoToken);
+    }, auditToken);
     expect(status).toBe(201);
     createdInvoiceIds.push(body.id);
     return body.id as string;
   }
   async function invoice(id: string): Promise<any> {
-    return (await api('GET', `/api/invoices/${id}`, undefined, hoToken)).body;
+    return (await api('GET', `/api/invoices/${id}`, undefined, auditToken)).body;
   }
   async function reconRow(txnRef: string): Promise<any[]> {
-    const { body } = await api('GET', '/api/reconciliation', undefined, hoToken);
+    const { body } = await api('GET', '/api/reconciliation', undefined, auditToken);
     return (body as any[]).filter(r => r.txn_ref === txnRef);
   }
   const draftBody = (allocations: unknown[], txn_amount: number, extra = {}) => ({
@@ -266,32 +269,33 @@ describe('HO — draft payments submitted after bank confirmation', () => {
     // A: 980 cash + 2% TDS (20) settles it; B: part payment of 500.
     const saved = await api('POST', '/api/payment-drafts', draftBody([
       { invoice_id: a, amount: 980, tds_pct: 2 }, { invoice_id: b, amount: 500 },
-    ], 1480), hoToken);
+    ], 1480), auditToken);
     expect(saved.status).toBe(201);
     draftId = saved.body.id;
     expect((await invoice(a)).payment_status).toBe('Not Paid');
-    expect((await api('GET', `/api/invoices/${a}/payments`, undefined, hoToken)).body).toHaveLength(0);
-    const list = await api('GET', '/api/payment-drafts', undefined, hoToken);
+    expect((await api('GET', `/api/invoices/${a}/payments`, undefined, auditToken)).body).toHaveLength(0);
+    const list = await api('GET', '/api/payment-drafts', undefined, auditToken);
     expect(list.body.find((d: any) => d.id === draftId).lines).toHaveLength(2);
   });
 
   it('blocks paying the drafted amount again by any route', async () => {
+    // The block protects every login, not just the one that can save drafts.
     const single = await api('POST', `/api/invoices/${a}/payments`, {
       amount: 1000, payment_type: 'NEFT', payment_ref: 'X', payment_date: '2026-04-06',
     }, hoToken);
     expect(single.status).toBe(400);
     expect(single.body.message).toMatch(/draft payment/);
-    const bulk = await api('POST', '/api/reconciliation/bulk-pay', draftBody([{ invoice_id: a, amount: 10 }], 10, { txn_ref: 'X' }), hoToken);
+    const bulk = await api('POST', '/api/reconciliation/bulk-pay', draftBody([{ invoice_id: a, amount: 10 }], 10, { txn_ref: 'X' }), auditToken);
     expect(bulk.status).toBe(400);
-    const second = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: b, amount: 1501 }], 1501), hoToken);
+    const second = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: b, amount: 1501 }], 1501), auditToken);
     expect(second.status).toBe(400);
   });
 
-  it('only HO can save, submit or discard; MD can look; site cannot', async () => {
+  it('only the Audit login can save, submit or discard', async () => {
     const body = { txn_ref: ref, txn_date: '2026-04-09', bank: 'HDFC' };
     expect((await api('GET', '/api/payment-drafts', undefined, mdToken)).status).toBe(200);
     expect((await api('GET', '/api/payment-drafts', undefined, siteToken)).status).toBe(403);
-    for (const token of [mdToken, siteToken]) {
+    for (const token of [hoToken, mdToken, siteToken]) {
       expect((await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: b, amount: 1 }], 1), token)).status).toBe(403);
       expect((await api('POST', `/api/payment-drafts/${draftId}/submit`, body, token)).status).toBe(403);
       expect((await api('DELETE', `/api/payment-drafts/${draftId}`, undefined, token)).status).toBe(403);
@@ -299,16 +303,16 @@ describe('HO — draft payments submitted after bank confirmation', () => {
   });
 
   it('needs a reference to submit, then records verified payments once', async () => {
-    const noRef = await api('POST', `/api/payment-drafts/${draftId}/submit`, { txn_ref: ' ', txn_date: '2026-04-09', bank: 'HDFC' }, hoToken);
+    const noRef = await api('POST', `/api/payment-drafts/${draftId}/submit`, { txn_ref: ' ', txn_date: '2026-04-09', bank: 'HDFC' }, auditToken);
     expect(noRef.status).toBe(400);
 
-    const submit = () => api('POST', `/api/payment-drafts/${draftId}/submit`, { txn_ref: ref, txn_date: '2026-04-09', bank: 'HDFC' }, hoToken);
+    const submit = () => api('POST', `/api/payment-drafts/${draftId}/submit`, { txn_ref: ref, txn_date: '2026-04-09', bank: 'HDFC' }, auditToken);
     const both = await Promise.all([submit(), submit()]);
     expect(both.map(r => r.status).sort()).toEqual([200, 404]);
 
     expect((await invoice(a)).payment_status).toBe('Paid');
     expect((await invoice(b)).payment_status).toBe('Partial');
-    const pays = (await api('GET', `/api/invoices/${a}/payments`, undefined, hoToken)).body;
+    const pays = (await api('GET', `/api/invoices/${a}/payments`, undefined, auditToken)).body;
     expect(pays).toHaveLength(1);
     expect(Number(pays[0].tds_amount)).toBe(20);
     expect(pays[0].payment_ref).toBe(ref);
@@ -319,8 +323,8 @@ describe('HO — draft payments submitted after bank confirmation', () => {
   });
 
   it('joins a cheque that is already recorded instead of listing it twice', async () => {
-    const saved = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: b, amount: 200 }], 200), hoToken);
-    const done = await api('POST', `/api/payment-drafts/${saved.body.id}/submit`, { txn_ref: ref, txn_date: '2026-04-09', bank: 'HDFC' }, hoToken);
+    const saved = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: b, amount: 200 }], 200), auditToken);
+    const done = await api('POST', `/api/payment-drafts/${saved.body.id}/submit`, { txn_ref: ref, txn_date: '2026-04-09', bank: 'HDFC' }, auditToken);
     expect(done.status).toBe(200);
     const rows = await reconRow(ref);
     expect(rows).toHaveLength(1);
@@ -329,23 +333,55 @@ describe('HO — draft payments submitted after bank confirmation', () => {
 
   it('refuses to submit when the invoice changed, and frees the balance on discard', async () => {
     const c = await newInvoice('DR-C', 1000);
-    const saved = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: c, amount: 500, tds_pct: 2 }], 500), hoToken);
-    const edit = await api('PATCH', `/api/invoices/${c}`, { invoice_no: `${tag}-DR-C`, invoice_amount: 2000, base_amount: 2000 }, hoToken);
+    const saved = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: c, amount: 500, tds_pct: 2 }], 500), auditToken);
+    const edit = await api('PATCH', `/api/invoices/${c}`, { invoice_no: `${tag}-DR-C`, invoice_amount: 2000, base_amount: 2000 }, auditToken);
     expect(edit.status).toBe(200);
-    const stale = await api('POST', `/api/payment-drafts/${saved.body.id}/submit`, { txn_ref: `${ref}-C`, txn_date: '2026-04-09', bank: 'HDFC' }, hoToken);
+    const stale = await api('POST', `/api/payment-drafts/${saved.body.id}/submit`, { txn_ref: `${ref}-C`, txn_date: '2026-04-09', bank: 'HDFC' }, auditToken);
     expect(stale.status).toBe(409);
     expect((await invoice(c)).payment_status).toBe('Not Paid');
 
-    expect((await api('DELETE', `/api/payment-drafts/${saved.body.id}`, undefined, hoToken)).status).toBe(200);
+    expect((await api('DELETE', `/api/payment-drafts/${saved.body.id}`, undefined, auditToken)).status).toBe(200);
     const pay = await api('POST', `/api/invoices/${c}/payments`, {
       amount: 2000, payment_type: 'NEFT', payment_ref: `${ref}-D`, payment_date: '2026-04-09',
-    }, hoToken);
+    }, auditToken);
     expect(pay.status).toBe(201);
   });
 
   it('rejects Cash drafts, which never reach the bank statement', async () => {
-    const res = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: b, amount: 1 }], 1, { txn_type: 'Cash' }), hoToken);
+    const res = await api('POST', '/api/payment-drafts', draftBody([{ invoice_id: b, amount: 1 }], 1, { txn_type: 'Cash' }), auditToken);
     expect(res.status).toBe(400);
+  });
+});
+
+describe('Audit-login tools are closed to other Head Office logins', () => {
+  const uuid = '00000000-0000-4000-8000-000000000000';
+
+  it('blocks the actions on the server, not just on screen', async () => {
+    const calls: [string, string, unknown][] = [
+      ['POST', '/api/invoices/bulk-revert-payments/preview', { ids: [uuid] }],
+      ['POST', '/api/invoices/bulk-revert-payments', { ids: [uuid], reason: 'test reason' }],
+      ['PATCH', `/api/reconciliation/${uuid}/bank`, { bank: 'HDFC' }],
+      ['GET', '/api/cashflow/payments?from=2026-01&to=2026-12', undefined],
+      ['POST', '/api/reconciliation/bulk-pay', {
+        txn_type: 'NEFT', txn_ref: 'X', txn_amount: 1, txn_date: '2026-04-05', bank: 'HDFC',
+        allocations: [{ invoice_id: uuid, amount: 1, included_gst_pct: 18 }],
+      }],
+    ];
+    for (const [method, path, body] of calls) {
+      expect((await api(method, path, body, hoToken)).status, path).toBe(403);
+      expect((await api(method, path, body, auditToken)).status, path).not.toBe(403);
+    }
+  });
+
+  it('gives the full cashflow to the Audit login and the earlier one to everyone else', async () => {
+    const audit = await api('GET', '/api/cashflow', undefined, auditToken);
+    expect(audit.body).toHaveProperty('cashflowByMode');
+    expect(audit.body).toHaveProperty('pettyCashReceived');
+    for (const token of [hoToken, mdToken]) {
+      const other = await api('GET', '/api/cashflow', undefined, token);
+      expect(other.status).toBe(200);
+      expect(Object.keys(other.body).sort()).toEqual(['cashflow', 'expenditure']);
+    }
   });
 });
 

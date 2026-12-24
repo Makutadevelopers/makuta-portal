@@ -118,8 +118,9 @@ export default function MgmtCashflow() {
   const grandTotal = totals.reduce((s, v) => s + v, 0);
   const allMonths = { from: months[0], to: months[months.length - 1] };
   // Only the Cashflow tab is made of payments; Expenditure figures stay plain text.
+  // The server sends the split, and allows listing payments, for the Audit login only.
   const drillInto = (target: CashflowDrill, value: number) =>
-    activeTab === 'cashflow' && value > 0 ? () => setDrill(target) : undefined;
+    activeTab === 'cashflow' && data.cashflowByMode && value > 0 ? () => setDrill(target) : undefined;
   const isEmpty = cats.length === 0 || grandTotal === 0;
 
   return (

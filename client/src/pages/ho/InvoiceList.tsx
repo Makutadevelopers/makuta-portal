@@ -2,6 +2,8 @@ import { useState, useMemo, useEffect, useRef, Fragment, FormEvent, ChangeEvent,
 import { useSites } from '../../hooks/useSites';
 import { Link, useSearchParams } from 'react-router-dom';
 import { downloadAuthenticated } from '../../api/client';
+import { useAuth } from '../../hooks/useAuth';
+import { hasAuditTools } from '../../utils/auditTools';
 import { useInvoices } from '../../hooks/useInvoices';
 import { useAgingCalc } from '../../hooks/useAgingCalc';
 import { invalidateQuery } from '../../hooks/useCachedQuery';
@@ -53,6 +55,8 @@ export default function InvoiceList() {
   const { invoices, loading, refresh, patchInvoice, removeInvoice } = useInvoices();
   const { withinTerms, overdue } = useAgingCalc();
   const { draftedByInvoice } = usePaymentDrafts();
+  // Draft payments, bulk Mark as Not Paid and the GST split in Bulk Pay.
+  const auditTools = hasAuditTools(useAuth().user);
   const { vendors } = useVendors();
   const [searchParams, setSearchParams] = useSearchParams();
   // ?view=<id> shows just that invoice — used by the payment links on Cashflow
@@ -220,7 +224,7 @@ export default function InvoiceList() {
         <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
           inv.pushed ? 'bg-green-50 text-green-600' : 'bg-orange-50 text-orange-600'
         }`}>{inv.pushed ? 'Master' : 'Draft'}</span>
-        {draftedByInvoice.has(inv.id) && (
+        {auditTools && draftedByInvoice.has(inv.id) && (
           <Link to="/bank-reconciliation"
             className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-50 text-blue-700 hover:underline"
             title={`${formatINR(draftedByInvoice.get(inv.id) ?? 0)} is in a draft payment waiting for bank confirmation. Click to open it.`}>
@@ -715,11 +719,13 @@ export default function InvoiceList() {
             className="px-4 py-1.5 bg-green-600 text-white text-sm font-medium rounded-lg hover:bg-green-700">
             Bulk Pay (1 Cheque / Txn)
           </button>
-          <button onClick={handleBulkRevert} disabled={bulkLoading}
-            className="px-4 py-1.5 bg-white border border-red-300 text-red-600 text-sm font-medium rounded-lg hover:bg-red-50 disabled:opacity-50"
-            title="Remove all payments on the selected invoices (unpaid ones are skipped)">
-            Mark as Not Paid
-          </button>
+          {auditTools && (
+            <button onClick={handleBulkRevert} disabled={bulkLoading}
+              className="px-4 py-1.5 bg-white border border-red-300 text-red-600 text-sm font-medium rounded-lg hover:bg-red-50 disabled:opacity-50"
+              title="Remove all payments on the selected invoices (unpaid ones are skipped)">
+              Mark as Not Paid
+            </button>
+          )}
           <button onClick={handleBulkDelete} disabled={bulkLoading}
             className="px-4 py-1.5 bg-red-600 text-white text-sm font-medium rounded-lg hover:bg-red-700 disabled:opacity-50"
             title="Move selected draft invoices to bin (finalized ones are skipped)">
@@ -751,6 +757,7 @@ export default function InvoiceList() {
           invoices={invoices.filter(i => selected.has(i.id))}
           agingMap={agingMap}
           draftedByInvoice={draftedByInvoice}
+          auditTools={auditTools}
           onClose={() => setShowBulkPay(false)}
           onDraftSaved={() => {
             setShowBulkPay(false);
@@ -2938,12 +2945,14 @@ interface BulkPayModalProps {
   agingMap: Map<string, { balance: number; daysLabel: string; daysNum: number }>;
   // Amount per invoice already held by draft payments; it can't be paid again.
   draftedByInvoice: Map<string, number>;
+  /** Shows the GST split and Save as draft (Audit login only). */
+  auditTools: boolean;
   onClose: () => void;
   onSaved: () => void;
   onDraftSaved: () => void;
 }
 
-function BulkPayModal({ invoices, agingMap, draftedByInvoice, onClose, onSaved, onDraftSaved }: BulkPayModalProps) {
+function BulkPayModal({ invoices, agingMap, draftedByInvoice, auditTools, onClose, onSaved, onDraftSaved }: BulkPayModalProps) {
   const { notify } = useToast();
   const today = new Date().toISOString().slice(0, 10);
 
@@ -3207,7 +3216,7 @@ function BulkPayModal({ invoices, agingMap, draftedByInvoice, onClose, onSaved, 
                   <th className="text-right px-3 py-2 font-medium">Invoice Amt</th>
                   <th className="text-right px-3 py-2 font-medium">Balance</th>
                   <th className="text-right px-3 py-2 font-medium w-20">TDS %</th>
-                  <th className="text-right px-3 py-2 font-medium w-20">Add GST %</th>
+                  <th className="text-right px-3 py-2 font-medium w-20">{auditTools ? 'Add GST %' : 'GST %'}</th>
                   <th className="text-right px-3 py-2 font-medium w-36">Allocate (cash)</th>
                 </tr>
               </thead>
@@ -3223,7 +3232,7 @@ function BulkPayModal({ invoices, agingMap, draftedByInvoice, onClose, onSaved, 
                       <td className="px-3 py-2 text-gray-600">{inv.site}</td>
                       <td className="px-3 py-2 text-right text-gray-700">
                         {formatINR(Number(inv.invoice_amount))}
-                        {lacksGstSplit(inv) && (
+                        {auditTools && lacksGstSplit(inv) && (
                           <label className="mt-1 flex items-center justify-end gap-1 text-[11px] text-gray-500 whitespace-nowrap"
                             title="This invoice was saved without a GST split. If the amount already includes GST, enter the rate: TDS is then taken on the basic value, and the split is saved on the invoice.">
                             Includes GST %
@@ -3247,8 +3256,8 @@ function BulkPayModal({ invoices, agingMap, draftedByInvoice, onClose, onSaved, 
                         {tds > 0 && (
                           <div className="text-[11px] text-amber-700 mt-0.5" title="TDS withheld on the basic (pre-GST) value">
                             −{formatINR(tds)}
-                            <div className="text-gray-500 whitespace-nowrap">on {formatINR(tdsBaseFor(inv))}</div>
-                            {lacksGstSplit(inv) && includedGstPctFor(inv) === 0 && (
+                            {auditTools && <div className="text-gray-500 whitespace-nowrap">on {formatINR(tdsBaseFor(inv))}</div>}
+                            {auditTools && lacksGstSplit(inv) && includedGstPctFor(inv) === 0 && (
                               <div className="text-red-600" title="This invoice was saved without a GST split, so TDS is on the full amount. If the amount includes GST, enter the rate under Invoice Amt.">No GST split</div>
                             )}
                           </div>
@@ -3319,7 +3328,7 @@ function BulkPayModal({ invoices, agingMap, draftedByInvoice, onClose, onSaved, 
 
         <div className="px-6 py-3 border-t border-gray-100 flex items-center justify-end gap-2 bg-gray-50/50">
           <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900">Cancel</button>
-          {txnType !== 'Cash' && (
+          {auditTools && txnType !== 'Cash' && (
             <button onClick={() => handleSubmit(true)} disabled={saving || !tallied}
               title="Not counted as paid. Submit it from Bank Reconciliation once it is on the bank statement."
               className="px-4 py-2 border border-[#1a3c5e] text-[#1a3c5e] bg-white text-sm font-medium rounded-lg hover:bg-blue-50 disabled:opacity-50">

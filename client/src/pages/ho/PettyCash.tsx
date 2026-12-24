@@ -6,6 +6,8 @@
 import { useEffect, useMemo, useState, useCallback, useRef, FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useSites } from '../../hooks/useSites';
+import { useAuth } from '../../hooks/useAuth';
+import { hasAuditTools } from '../../utils/auditTools';
 import AppShell from '../../components/layout/AppShell';
 import ExportButton from '../../components/shared/ExportButton';
 import ActionsMenu from '../../components/shared/ActionsMenu';
@@ -287,6 +289,7 @@ function SiteDrilldownModal({ site, canEditDisbursements, highlightId, onClose, 
   onClose: () => void;
   onChanged?: () => void;
 }) {
+  const linkInvoices = hasAuditTools(useAuth().user);
   const { notify } = useToast();
   const [disbursements, setDisbursements] = useState<PettyCashDisbursement[]>([]);
   const [expenses, setExpenses] = useState<PettyCashExpense[]>([]);
@@ -368,7 +371,8 @@ function SiteDrilldownModal({ site, canEditDisbursements, highlightId, onClose, 
                         {a.type === 'in'
                           ? `Received via ${a.row.mode}${a.row.reference ? ` — ${a.row.reference}` : ''}`
                           : a.row.purpose}
-                        {a.type === 'out' && a.row.invoice_id && (
+                        {a.type === 'out' && !linkInvoices && a.row.invoice_no && <span className="text-gray-400"> · Inv #{a.row.invoice_no}</span>}
+                        {a.type === 'out' && linkInvoices && a.row.invoice_id && (
                           <>
                             <span className="text-gray-400"> · </span>
                             <Link to={`/invoices?view=${a.row.invoice_id}`} className="text-blue-600 hover:underline">

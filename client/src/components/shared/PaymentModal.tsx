@@ -7,6 +7,7 @@ import { formatINR, formatINRPaisa, formatDate } from '../../utils/formatters';
 import { PAYMENT_TYPES } from '../../utils/constants';
 import { savePaymentDraft } from '../../api/paymentDrafts';
 import { useAuth } from '../../hooks/useAuth';
+import { hasAuditTools } from '../../utils/auditTools';
 import { refreshPaymentDrafts, usePaymentDrafts } from '../../hooks/usePaymentDrafts';
 import BankSelect from './BankSelect';
 
@@ -152,7 +153,7 @@ export default function PaymentModal({ invoice, balance: outstanding, onClose, o
     }
   }
 
-  const canSaveDraft = user?.role === 'ho' && paymentType !== 'Cash';
+  const canSaveDraft = hasAuditTools(user) && paymentType !== 'Cash';
 
   return (
     <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50" onClick={onClose}>

@@ -14,7 +14,7 @@ export function refreshPaymentDrafts(): void {
 
 export function usePaymentDrafts() {
   const { user } = useAuth();
-  const enabled = user?.role === 'ho' || user?.role === 'mgmt';
+  const enabled = user?.role === 'ho';
   const { data, error } = useCachedQuery(KEY, getPaymentDrafts, { enabled });
   const drafts = data ?? NONE;
 

@@ -7,6 +7,7 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/rbac';
+import { requireAuditTools } from '../middleware/auditTools';
 import {
   bulkPay, listReconciliation, verifyReconciliation, updateReconciliationDate,
   updateBankTxnRef, updateBankTxnBank, revertBankTxn,
@@ -24,7 +25,8 @@ router.patch('/:id/date', requireRole(['ho']), updateReconciliationDate);
 // Correct a mistyped cheque / transaction reference (syncs linked payments).
 router.patch('/:id/ref', requireRole(['ho']), updateBankTxnRef);
 // Correct the bank a cheque / transaction was paid from (syncs linked payments).
-router.patch('/:id/bank', requireRole(['ho']), updateBankTxnBank);
+// Audit login only.
+router.patch('/:id/bank', requireAuditTools, updateBankTxnBank);
 // Reverse an entire cheque: deletes every linked payment, recomputes each
 // invoice's status, and removes the bank transaction row.
 router.post('/:id/revert', requireRole(['ho']), revertBankTxn);

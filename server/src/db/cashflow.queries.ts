@@ -14,6 +14,11 @@ export interface CashflowFilters {
   vendor: string;    // '' = every vendor
   /** Sites the caller is restricted to; undefined = unrestricted. */
   allowedSites?: string[];
+  /**
+   * Month an applied credit note counts in: the note's own date, or the day it
+   * was applied to the invoice.
+   */
+  creditNotesBy: 'note_date' | 'allocated_date';
 }
 
 export interface PivotRow {
@@ -66,9 +71,10 @@ interface CashflowSource {
   groupExpr: string;
   labelExpr: string;
   byVendor: boolean;
+  creditNoteDate: 'cn.cn_date' | 'cna.allocated_at';
 }
 
-function buildSource({ site, category, vendor, allowedSites }: CashflowFilters): CashflowSource {
+function buildSource({ site, category, vendor, allowedSites, creditNotesBy }: CashflowFilters): CashflowSource {
   const conditions: string[] = [];
   const params: (string | string[])[] = [];
 
@@ -111,6 +117,7 @@ function buildSource({ site, category, vendor, allowedSites }: CashflowFilters):
     groupExpr: byVendor ? 'LOWER(TRIM(COALESCE(v.name, i.vendor_name)))' : 'i.purpose',
     labelExpr: byVendor ? 'COALESCE(v.name, i.vendor_name)' : 'i.purpose',
     byVendor,
+    creditNoteDate: creditNotesBy === 'note_date' ? 'cn.cn_date' : 'cna.allocated_at',
   };
 }
 
@@ -119,14 +126,15 @@ function buildSource({ site, category, vendor, allowedSites }: CashflowFilters):
 // payments (cash/cheque/NEFT/RTGS/IMPS/UPI/petty_cash all live in one
 // `payments` table regardless of type, so no type filter is needed here)
 // and credit note allocations, which settle part of an invoice without any
-// money moving and previously fell out of this total entirely. An allocation
-// counts in the month of its credit note's own date, not the day it was applied,
-// so the allocated and unallocated parts of a credit note stay in one month.
+// money moving and previously fell out of this total entirely. With
+// creditNotesBy = 'note_date' an allocation counts in the month of its credit
+// note's own date, so the allocated and unallocated parts of a credit note stay
+// in one month.
 //
 // Everything that isn't cheque, cash or petty cash is a bank transfer (NEFT,
 // RTGS, IMPS, UPI), so 'online' is the catch-all. That guarantees the modes
 // always add up to the cashflow total.
-function settlementsSql({ whereClause, vendorJoin, groupExpr, labelExpr }: CashflowSource): string {
+function settlementsSql({ whereClause, vendorJoin, groupExpr, labelExpr, creditNoteDate }: CashflowSource): string {
   const invoiceColumns = `
            i.id AS invoice_id,
            i.invoice_no,
@@ -157,7 +165,7 @@ function settlementsSql({ whereClause, vendorJoin, groupExpr, labelExpr }: Cashf
          ${whereClause}
          UNION ALL
          SELECT
-           TO_CHAR(cn.cn_date, 'YYYY-MM') AS month,
+           TO_CHAR(${creditNoteDate}, 'YYYY-MM') AS month,
            ${groupExpr} AS grp,
            ${labelExpr} AS raw_label,
            'credit_note' AS mode,
@@ -165,7 +173,7 @@ function settlementsSql({ whereClause, vendorJoin, groupExpr, labelExpr }: Cashf
            cna.id AS id,
            NULL AS payment_type,
            cn.cn_no AS payment_ref,
-           TO_CHAR(cn.cn_date, 'YYYY-MM-DD') AS paid_on,
+           TO_CHAR(${creditNoteDate}, 'YYYY-MM-DD') AS paid_on,
            ${invoiceColumns}
          FROM credit_note_allocations cna
          JOIN credit_notes cn ON cn.id = cna.credit_note_id

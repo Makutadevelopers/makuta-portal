@@ -9,6 +9,7 @@ import { formatINR, formatDate } from '../../utils/formatters';
 import { scopeToSite, ReconciliationScope } from '../../utils/reconciliationScope';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useAuth } from '../../hooks/useAuth';
+import { hasAuditTools } from '../../utils/auditTools';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { MobileCard, CardField } from '../../components/ui/MobileCard';
 
@@ -62,6 +63,8 @@ export default function BankReconciliation() {
   const [revertError, setRevertError] = useState<string | null>(null);
   const { user } = useAuth();
   const canEditDate = user?.role === 'ho';
+  // Draft payments, bank edit and amounts that follow the project filter.
+  const auditTools = hasAuditTools(user);
   const isMobile = useIsMobile();
   const { ref: stickyHeaderRef, height: stickyHeaderHeight } = useStickyHeaderHeight();
 
@@ -206,21 +209,21 @@ export default function BankReconciliation() {
 
   // `scope` is the selected project's part of each transaction. The row itself is
   // left whole because edit, verify and revert always act on the entire cheque.
-  const filtered = useMemo(() => rows.map(r => ({ ...r, scope: scopeToSite(r, fSite) })).filter(r => {
+  const filtered = useMemo(() => rows.map(r => ({ ...r, scope: scopeToSite(r, auditTools ? fSite : 'All') })).filter(r => {
     if (fType !== 'All' && r.txn_type !== fType) return false;
     if (fMonth !== 'All' && r.txn_date?.slice(0, 7) !== fMonth) return false;
     if (fVerified === 'Verified' && !r.verified_at) return false;
     if (fVerified === 'Pending' && r.verified_at) return false;
     // A transaction matches a site filter when any of its allocations
     // settles an invoice for that site (a cheque can span sites).
-    if (fSite !== 'All' && r.scope.allocations.length === 0) return false;
+    if (fSite !== 'All' && !r.allocations.some(a => a.site === fSite)) return false;
     if (search) {
       const q = search.toLowerCase();
       const vendors = r.scope.allocations.map(a => a.vendor_name).join(' ');
       if (!`${r.txn_ref} ${r.bank ?? ''} ${vendors}`.toLowerCase().includes(q)) return false;
     }
     return true;
-  }), [rows, search, fType, fSite, fMonth, fVerified]);
+  }), [rows, search, fType, fSite, fMonth, fVerified, auditTools]);
 
   const totalTxn = filtered.reduce((s, r) => s + r.scope.txnAmount, 0);
   const totalAlloc = filtered.reduce((s, r) => s + r.scope.allocatedTotal, 0);
@@ -280,10 +283,10 @@ export default function BankReconciliation() {
     );
   }
 
-  // Bank name with an Edit link (HO only) and its popover. The caller supplies
+  // Bank name with an Edit link (Audit login only) and its popover. The caller supplies
   // the `relative` wrapper, which must not clip overflow.
   function renderBank(r: BankReconciliationRow): ReactNode {
-    if (!canEditDate) return r.bank ?? '—';
+    if (!auditTools) return r.bank ?? '—';
     return (
       <>
         <span className="flex min-w-0 items-center gap-2">
@@ -399,7 +402,7 @@ export default function BankReconciliation() {
                   when any one allocation matches the project filter — but the
                   breakdown underneath should only show that project's own
                   invoices, not every site the cheque happened to touch. */}
-              {r.scope.allocations.map(a => (
+              {r.scope.allocations.filter(a => fSite === 'All' || a.site === fSite).map(a => (
                 <tr key={a.payment_id} className="border-t border-gray-50">
                   <td className="px-3 py-2 font-medium text-gray-900">{a.invoice_no}</td>
                   <td className="px-3 py-2 text-gray-700">{a.vendor_name}</td>
@@ -522,7 +525,7 @@ export default function BankReconciliation() {
         <Kpi label="Verified vs statement" value={`${verifiedCount} / ${filtered.length}`} tone={filtered.length > 0 && verifiedCount === filtered.length ? 'ok' : 'neutral'} />
       </div>
 
-      <PaymentDraftsPanel site={fSite} canEdit={canEditDate} onSubmitted={() => load({ silent: true })} />
+      {auditTools && <PaymentDraftsPanel site={fSite} onSubmitted={() => load({ silent: true })} />}
 
       {/* Mobile: card list. Desktop: the wide table below. */}
       {isMobile ? (

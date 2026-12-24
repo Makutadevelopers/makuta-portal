@@ -14,6 +14,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { query, withTransaction } from '../db/query';
+import { hasAuditTools } from '../middleware/auditTools';
 import { logAudit } from '../services/audit.service';
 import { paymentStatusCase, resyncBankTxnAmount } from '../services/payment.service';
 import { draftedAmount, draftNote, findBankTxn, markBankTxnVerified } from '../db/paymentDraft.queries';
@@ -321,6 +322,10 @@ export async function auditGstSplits(splitsSaved: SavedSplit[], userId: string):
 export async function bulkPay(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const data = bulkPaySchema.parse(req.body);
+    if (data.allocations.some(a => a.included_gst_pct) && !hasAuditTools(req.user)) {
+      res.status(403).json({ error: 'Forbidden', message: '"Includes GST %" is available to the Audit login only' });
+      return;
+    }
     const { id: userId } = req.user!;
 
     const isCash = data.txn_type.trim().toLowerCase() === 'cash';

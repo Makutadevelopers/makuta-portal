@@ -10,8 +10,6 @@ import PaymentDraftModal from './PaymentDraftModal';
 interface Props {
   /** Selected project; 'All' shows every draft. */
   site: string;
-  /** MD sees the list without the actions. */
-  canEdit: boolean;
   /** Called after a draft becomes a real payment. */
   onSubmitted: () => void;
 }
@@ -23,7 +21,7 @@ function uniqueSummary(values: (string | null)[]): string {
 }
 
 /** Draft payments waiting to appear on the bank statement. Hidden when empty. */
-export default function PaymentDraftsPanel({ site, canEdit, onSubmitted }: Props) {
+export default function PaymentDraftsPanel({ site, onSubmitted }: Props) {
   const { drafts, error } = usePaymentDrafts();
   const { notify } = useToast();
   const { confirm, dialog } = useConfirm();
@@ -83,7 +81,7 @@ export default function PaymentDraftsPanel({ site, canEdit, onSubmitted }: Props
               <th className="text-left px-4 py-2 font-medium">Invoices</th>
               <th className="text-left px-4 py-2 font-medium">Saved by</th>
               <th className="text-right px-4 py-2 font-medium">Amount</th>
-              {canEdit && <th className="px-4 py-2"><span className="sr-only">Actions</span></th>}
+              <th className="px-4 py-2"><span className="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody>
@@ -103,15 +101,13 @@ export default function PaymentDraftsPanel({ site, canEdit, onSubmitted }: Props
                   {formatINR(amount)}
                   {isSplit && <div className="text-[11px] font-normal text-gray-400">of {formatINR(d.txn_amount)}</div>}
                 </td>
-                {canEdit && (
-                  <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                    <button onClick={() => setReviewing(d)}
-                      className="px-3 py-1.5 bg-green-600 text-white text-xs font-medium rounded-lg hover:bg-green-700">
-                      Check and submit
-                    </button>
-                    <button onClick={() => discard(d)} className="ml-3 text-xs text-gray-500 hover:text-red-600">Discard</button>
-                  </td>
-                )}
+                <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                  <button onClick={() => setReviewing(d)}
+                    className="px-3 py-1.5 bg-green-600 text-white text-xs font-medium rounded-lg hover:bg-green-700">
+                    Check and submit
+                  </button>
+                  <button onClick={() => discard(d)} className="ml-3 text-xs text-gray-500 hover:text-red-600">Discard</button>
+                </td>
               </tr>
             ))}
           </tbody>

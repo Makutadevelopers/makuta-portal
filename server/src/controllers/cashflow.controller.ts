@@ -1,16 +1,17 @@
 // cashflow.controller.ts
 // GET /api/cashflow?site=All&category=All&vendor= — ho + mgmt + project_manager
-// Returns expenditure (by invoice_date month), cashflow (by payment_date month)
-// and cashflowByMode (the same cashflow split by how it was settled), plus the
+// Returns expenditure (by invoice_date month) and cashflow (by payment_date month).
+// The Audit login also gets cashflowByMode (the same cashflow split by how it was settled), plus the
 // unallocated credit notes and petty cash received that also count in the total.
-// Those two are null when they don't apply to the filters or the caller's role.
+// Those two are null when they don't apply to the filters.
 //
 // GET /api/cashflow/payments?from=YYYY-MM&to=YYYY-MM&mode=&group= (+ the filters above)
-// Returns the individual payments behind one cashflow figure.
+// Returns the individual payments behind one cashflow figure. Audit login only.
 
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { scopedSites } from '../middleware/auth';
+import { hasAuditTools } from '../middleware/auditTools';
 import {
   CashflowFilters,
   SETTLEMENT_MODES,
@@ -44,6 +45,7 @@ function readFilters(req: Request, res: Response): CashflowFilters | null {
     site,
     category: (req.query.category as string) || 'All',
     vendor: (req.query.vendor as string) || '',
+    creditNotesBy: hasAuditTools(req.user) ? 'note_date' : 'allocated_date',
     allowedSites,
   };
 }
@@ -53,10 +55,16 @@ export async function getCashflow(req: Request, res: Response, next: NextFunctio
     const filters = readFilters(req, res);
     if (!filters) return;
 
+    if (!hasAuditTools(req.user)) {
+      const [expenditure, cashflow] = await Promise.all([getExpenditureTotals(filters), getCashflowTotals(filters)]);
+      res.json({ expenditure, cashflow });
+      return;
+    }
+
     // Neither credit notes nor petty cash received has a category, and petty cash
-    // received has no vendor. The MD has no access to petty cash.
+    // received has no vendor.
     const noCategory = filters.category === 'All';
-    const showPettyCash = noCategory && !filters.vendor && req.user?.role !== 'mgmt';
+    const showPettyCash = noCategory && !filters.vendor;
 
     const [expenditure, cashflow, cashflowByMode, creditNotesUnallocated, pettyCashReceived] = await Promise.all([
       getExpenditureTotals(filters),
@@ -77,13 +85,7 @@ export async function getCashflowPayments(req: Request, res: Response, next: Nex
     const filters = readFilters(req, res);
     if (!filters) return;
 
-    const rows = await listCashflowPayments(filters, paymentsQuerySchema.parse(req.query));
-    // The MD has no access to petty cash, so never hand over a petty-cash entry.
-    res.json(
-      req.user?.role === 'mgmt'
-        ? rows.map(r => ({ ...r, petty_cash_expense_id: null, petty_cash_site: null }))
-        : rows
-    );
+    res.json(await listCashflowPayments(filters, paymentsQuerySchema.parse(req.query)));
   } catch (err) {
     next(err);
   }
