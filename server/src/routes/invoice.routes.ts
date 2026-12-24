@@ -25,6 +25,7 @@ import {
   clearDispute,
   recomputeAllStatuses,
 } from '../controllers/invoice.controller';
+import { bulkRevertPayments, previewBulkRevertPayments } from '../controllers/payment.controller';
 
 const router = Router();
 
@@ -42,6 +43,8 @@ router.post('/', requireRole(['ho', 'site']), createInvoice);
 router.post('/batch', requireRole(['ho']), createInvoiceBatch);
 router.post('/bulk-finalize', requireRole(['ho']), bulkPushInvoices);
 router.post('/bulk-delete', requireRole(['ho']), bulkDeleteInvoices);
+router.post('/bulk-revert-payments/preview', requireRole(['ho']), previewBulkRevertPayments);
+router.post('/bulk-revert-payments', requireRole(['ho']), bulkRevertPayments);
 router.post('/recompute-statuses', requireRole(['ho']), recomputeAllStatuses);
 router.patch('/:id', requireRole(['ho', 'site']), updateInvoice);
 router.post('/:id/push', requireRole(['ho']), pushInvoice);

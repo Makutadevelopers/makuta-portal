@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router-dom';
 import { downloadAuthenticated } from '../../api/client';
 import { useInvoices } from '../../hooks/useInvoices';
 import { useAgingCalc } from '../../hooks/useAgingCalc';
+import { invalidateQuery } from '../../hooks/useCachedQuery';
 import { useVendors } from '../../hooks/useVendors';
 import { pushInvoice, undoPushInvoice, bulkFinalizeInvoices, bulkDeleteInvoices, getInvoiceHistory, AuditLogEntry, createInvoice, createInvoiceBatch, updateInvoice, deleteInvoice as deleteInvoiceApi, recomputeInvoiceStatuses, getInvoiceLineItems } from '../../api/invoices';
 import { uploadAttachment, getAttachments, deleteAttachment, Attachment } from '../../api/attachments';
@@ -23,6 +24,7 @@ import DisputeModal from '../../components/shared/DisputeModal';
 import ActionsMenu from '../../components/shared/ActionsMenu';
 import PaymentModal from '../../components/shared/PaymentModal';
 import RevertPaymentModal from '../../components/shared/RevertPaymentModal';
+import BulkRevertPaymentModal from '../../components/shared/BulkRevertPaymentModal';
 import PayFromPettyCashModal from '../../components/shared/PayFromPettyCashModal';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { useToast } from '../../context/ToastContext';
@@ -97,6 +99,7 @@ export default function InvoiceList() {
   const [pettyCashInvoice, setPettyCashInvoice] = useState<Invoice | null>(null);
   const [revertInvoice, setRevertInvoice] = useState<Invoice | null>(null);
   const [showBulkPay, setShowBulkPay] = useState(false);
+  const [bulkRevertIds, setBulkRevertIds] = useState<string[] | null>(null);
   // History panel state
   const [historyInvoice, setHistoryInvoice] = useState<Invoice | null>(null);
   const [historyPayments, setHistoryPayments] = useState<Payment[]>([]);
@@ -366,6 +369,16 @@ export default function InvoiceList() {
     } finally {
       setBulkLoading(false);
     }
+  }
+
+  function handleBulkRevert() {
+    // Only Paid / Partial invoices have payments to remove — filter the selection.
+    const paidIds = invoices
+      .filter(i => selected.has(i.id) && i.payment_status !== 'Not Paid')
+      .map(i => i.id);
+    if (paidIds.length === 0) { notify('No paid invoices in selection'); return; }
+    if (paidIds.length > 500) { notify('Select at most 500 paid invoices at a time', 'error'); return; }
+    setBulkRevertIds(paidIds);
   }
 
   async function handleBulkDelete() {
@@ -680,6 +693,11 @@ export default function InvoiceList() {
             className="px-4 py-1.5 bg-green-600 text-white text-sm font-medium rounded-lg hover:bg-green-700">
             Bulk Pay (1 Cheque / Txn)
           </button>
+          <button onClick={handleBulkRevert} disabled={bulkLoading}
+            className="px-4 py-1.5 bg-white border border-red-300 text-red-600 text-sm font-medium rounded-lg hover:bg-red-50 disabled:opacity-50"
+            title="Remove all payments on the selected invoices (unpaid ones are skipped)">
+            Mark as Not Paid
+          </button>
           <button onClick={handleBulkDelete} disabled={bulkLoading}
             className="px-4 py-1.5 bg-red-600 text-white text-sm font-medium rounded-lg hover:bg-red-700 disabled:opacity-50"
             title="Move selected draft invoices to bin (finalized ones are skipped)">
@@ -716,6 +734,20 @@ export default function InvoiceList() {
             setSelected(new Set());
             notify('Bulk payment recorded');
             refresh();
+          }}
+        />
+      )}
+
+      {bulkRevertIds && (
+        <BulkRevertPaymentModal
+          ids={bulkRevertIds}
+          onClose={() => setBulkRevertIds(null)}
+          onReverted={() => {
+            setBulkRevertIds(null);
+            setSelected(new Set());
+            refresh();
+            // Balance and Days come from aging; reload it so they reappear now.
+            invalidateQuery('/aging');
           }}
         />
       )}
@@ -774,7 +806,7 @@ export default function InvoiceList() {
       <RevertPaymentModal
         invoice={revertInvoice}
         onClose={() => setRevertInvoice(null)}
-        onReverted={(id) => patchInvoice(id)}
+        onReverted={(id) => { patchInvoice(id); invalidateQuery('/aging'); }}
       />
 
       {/* Attachment Viewer */}

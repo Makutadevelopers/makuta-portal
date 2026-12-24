@@ -145,6 +145,129 @@ export async function resyncBankTxnAmount(tx: TxClient, txnId: string): Promise<
   await tx.query(`UPDATE bank_transactions SET txn_amount = $1 WHERE id = $2`, [agg.total, txnId]);
 }
 
+export interface RevertedPayment {
+  id: string;
+  invoice_id: string;
+  amount: number | string;
+  bank_txn_id: string | null;
+}
+
+/**
+ * Delete every payment on the given invoices and undo what those payments
+ * touched: petty cash floats, shared cheques, and invoice status. Shared by the
+ * single and bulk "Mark as Not Paid" actions so the two cannot drift apart.
+ *
+ * The caller must already hold FOR UPDATE locks on the invoices and must do its
+ * own access checks. Returns the deleted rows (for the audit log) and each
+ * invoice's new status — Not Paid, unless credit notes still cover part of it.
+ */
+export async function revertPaymentsForInvoices<P extends RevertedPayment>(
+  tx: TxClient,
+  invoiceIds: string[],
+  userId: string,
+): Promise<{ reverted: P[]; statuses: Map<string, string> }> {
+  const reverted = await tx.query<P>(
+    `SELECT * FROM payments WHERE invoice_id = ANY($1::uuid[]) ORDER BY payment_date, created_at`,
+    [invoiceIds],
+  );
+  const statuses = new Map<string, string>();
+  if (reverted.length === 0) return { reverted, statuses };
+
+  // If any of these payments were made from petty cash, free the float back up
+  // too. petty_cash_expenses.payment_id is ON DELETE SET NULL (not cascade), so
+  // deleting the payment below would otherwise just orphan the expense row —
+  // still debited, no longer linked to anything — leaving the site's float
+  // permanently short by that amount. Must run before the DELETE below, while
+  // payment_id is still set to match against.
+  await tx.query(
+    `UPDATE petty_cash_expenses SET deleted_at = NOW(), deleted_by = $1
+     WHERE payment_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+    [userId, reverted.map(p => p.id)],
+  );
+
+  // Hard-delete the payments, then re-tally every cheque they touched. The
+  // cheques are locked first, in a fixed order, so two reversals sharing a
+  // cheque cannot each miss the other's deletions when re-summing it.
+  const txnIds = [...new Set(reverted.map(p => p.bank_txn_id).filter((id): id is string => !!id))];
+  if (txnIds.length > 0) {
+    await tx.query(
+      `SELECT id FROM bank_transactions WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
+      [txnIds],
+    );
+  }
+  await tx.query(`DELETE FROM payments WHERE invoice_id = ANY($1::uuid[])`, [invoiceIds]);
+  for (const txnId of txnIds) {
+    await resyncBankTxnAmount(tx, txnId);
+  }
+
+  // Recompute status and clear the site minor-payment flag now that the
+  // payments are gone.
+  const rows = await tx.query<{ id: string; payment_status: string }>(
+    `UPDATE invoices
+        SET payment_status = ${paymentStatusCase('invoices')},
+            minor_payment = FALSE,
+            updated_at = NOW()
+      WHERE id = ANY($1::uuid[])
+      RETURNING id, payment_status`,
+    [invoiceIds],
+  );
+  for (const r of rows) statuses.set(r.id, r.payment_status);
+  return { reverted, statuses };
+}
+
+export interface RevertPreview {
+  invoices: number;
+  payments: number;
+  cash_total: number;
+  petty_cash_payments: number;
+  credit_note_invoices: number;
+  verified_refs: string[];
+  shared_refs: string[];
+}
+
+/** Read-only summary of what a bulk "Mark as Not Paid" would undo. */
+export async function previewRevertPayments(invoiceIds: string[]): Promise<RevertPreview> {
+  const totals = await queryOne<{
+    invoices: number; payments: number; cash_total: string; petty_cash_payments: number; credit_note_invoices: number;
+  }>(
+    `WITH p AS (
+       SELECT p.* FROM payments p
+         JOIN invoices i ON i.id = p.invoice_id
+        WHERE p.invoice_id = ANY($1::uuid[]) AND i.deleted_at IS NULL
+     )
+     SELECT COUNT(DISTINCT invoice_id)::int AS invoices,
+            COUNT(*)::int AS payments,
+            COALESCE(SUM(amount + gst_added_amount), 0)::text AS cash_total,
+            (SELECT COUNT(*)::int FROM petty_cash_expenses e
+              WHERE e.payment_id IN (SELECT id FROM p) AND e.deleted_at IS NULL) AS petty_cash_payments,
+            (SELECT COUNT(DISTINCT invoice_id)::int FROM credit_note_allocations
+              WHERE invoice_id IN (SELECT invoice_id FROM p)) AS credit_note_invoices
+       FROM p`,
+    [invoiceIds],
+  );
+  const txns = await query<{ txn_ref: string; verified: boolean; shared: boolean }>(
+    `SELECT bt.txn_ref,
+            bt.verified_at IS NOT NULL AS verified,
+            EXISTS (SELECT 1 FROM payments o
+                     WHERE o.bank_txn_id = bt.id AND o.invoice_id <> ALL($1::uuid[])) AS shared
+       FROM bank_transactions bt
+      WHERE bt.id IN (SELECT p.bank_txn_id FROM payments p
+                        JOIN invoices i ON i.id = p.invoice_id
+                       WHERE p.invoice_id = ANY($1::uuid[]) AND i.deleted_at IS NULL)
+      ORDER BY bt.txn_date, bt.txn_ref`,
+    [invoiceIds],
+  );
+  return {
+    invoices: totals?.invoices ?? 0,
+    payments: totals?.payments ?? 0,
+    cash_total: Number(totals?.cash_total ?? 0),
+    petty_cash_payments: totals?.petty_cash_payments ?? 0,
+    credit_note_invoices: totals?.credit_note_invoices ?? 0,
+    verified_refs: txns.filter(t => t.verified).map(t => t.txn_ref),
+    shared_refs: txns.filter(t => t.shared).map(t => t.txn_ref),
+  };
+}
+
 /**
  * Recompute and update the payment_status of a single invoice.
  */

@@ -13,7 +13,7 @@ import { query, withTransaction } from '../db/query';
 import { logAudit } from '../services/audit.service';
 import { notifyPaymentEdited } from '../services/email.service';
 import { userHasSite, isSiteScoped } from '../middleware/auth';
-import { paymentStatusCase, syncBankTxnForPayment, resyncBankTxnAmount } from '../services/payment.service';
+import { paymentStatusCase, syncBankTxnForPayment, revertPaymentsForInvoices, previewRevertPayments } from '../services/payment.service';
 
 const MINOR_LIMIT = 50000;
 
@@ -542,53 +542,18 @@ export async function revertInvoicePayments(req: Request, res: Response, next: N
         return { status: 403, body: { error: 'Forbidden', message: 'Finalized invoices can only be reverted by Head Office' } };
       }
 
-      const payments = await tx.query<PaymentRow>(
-        `SELECT * FROM payments WHERE invoice_id = $1 ORDER BY payment_date, created_at`,
-        [invoiceId]
-      );
-      if (payments.length === 0) {
+      const { reverted, statuses } = await revertPaymentsForInvoices<PaymentRow>(tx, [invoiceId], userId);
+      if (reverted.length === 0) {
         return { status: 400, body: { error: 'Bad Request', message: 'This invoice has no payments to revert' } };
       }
-
-      // If any of these payments were made from petty cash, free the float
-      // back up too. petty_cash_expenses.payment_id is ON DELETE SET NULL (not
-      // cascade), so deleting the payment below would otherwise just orphan the
-      // expense row — still debited, no longer linked to anything — leaving
-      // the site's float permanently short by that amount. Must run before the
-      // DELETE below, while payment_id is still set to match against.
-      const paymentIds = payments.map(p => p.id);
-      await tx.query(
-        `UPDATE petty_cash_expenses SET deleted_at = NOW(), deleted_by = $1
-         WHERE payment_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
-        [userId, paymentIds]
-      );
-
-      // Hard-delete the payments, then re-tally every cheque they touched.
-      const txnIds = [...new Set(payments.map(p => p.bank_txn_id).filter((id): id is string => !!id))];
-      await tx.query(`DELETE FROM payments WHERE invoice_id = $1`, [invoiceId]);
-      for (const txnId of txnIds) {
-        await resyncBankTxnAmount(tx, txnId);
-      }
-
-      // Recompute status (Not Paid unless credit notes still cover part of it)
-      // and clear the site minor-payment flag now that the payments are gone.
-      const statusRow = await tx.queryOne<{ payment_status: string }>(
-        `UPDATE invoices
-            SET payment_status = ${paymentStatusCase('invoices')},
-                minor_payment = FALSE,
-                updated_at = NOW()
-          WHERE id = $1
-          RETURNING payment_status`,
-        [invoiceId]
-      );
 
       return {
         status: 200,
         body: {
           invoiceId,
           before: invoice.payment_status,
-          newStatus: statusRow?.payment_status ?? 'Not Paid',
-          reverted: payments,
+          newStatus: statuses.get(invoiceId) ?? 'Not Paid',
+          reverted,
           vendorName: invoice.vendor_name,
           invoiceNo: invoice.invoice_no,
         },
@@ -621,6 +586,90 @@ export async function revertInvoicePayments(req: Request, res: Response, next: N
     }
 
     res.json({ invoice_payment_status: newStatus, reverted_count: reverted.length });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ── Bulk "Mark as Not Paid" (HO only) ───────────────────────────────────────
+
+const bulkRevertIds = z.array(z.string().uuid()).min(1).max(500, 'Select at most 500 invoices at a time');
+const bulkRevertPreviewSchema = z.object({ ids: bulkRevertIds });
+const bulkRevertSchema = revertSchema.extend({ ids: bulkRevertIds });
+
+/** POST /api/invoices/bulk-revert-payments/preview — what would be undone. Changes nothing. */
+export async function previewBulkRevertPayments(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { ids } = bulkRevertPreviewSchema.parse(req.body);
+    res.json(await previewRevertPayments([...new Set(ids)]));
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/invoices/bulk-revert-payments — reverse all payments on many
+ * invoices at once. All-or-nothing. Invoices in the bin or without payments are
+ * skipped. The payments are hard-deleted, so the per-invoice audit rows that
+ * hold their details are written in the same transaction: if they cannot be
+ * saved, nothing is deleted.
+ */
+export async function bulkRevertPayments(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { ids, reason } = bulkRevertSchema.parse(req.body);
+    const uniqueIds = [...new Set(ids)];
+    const userId = req.user!.id;
+
+    const result = await withTransaction(async (tx) => {
+      const invoices = await tx.query<{ id: string; invoice_no: string | null; payment_status: string }>(
+        `SELECT id, invoice_no, payment_status FROM invoices
+          WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL
+          ORDER BY id FOR UPDATE`,
+        [uniqueIds]
+      );
+      // Only invoices that really have payments: one settled purely by credit
+      // notes has nothing to reverse and must be left untouched.
+      const withPayments = await tx.query<{ invoice_id: string }>(
+        `SELECT DISTINCT invoice_id FROM payments WHERE invoice_id = ANY($1::uuid[])`,
+        [invoices.map(i => i.id)]
+      );
+      const payable = new Set(withPayments.map(r => r.invoice_id));
+      const targets = invoices.filter(i => payable.has(i.id));
+      if (targets.length === 0) return null;
+
+      const { reverted, statuses } = await revertPaymentsForInvoices<PaymentRow>(tx, targets.map(i => i.id), userId);
+
+      const auditRows = targets.map(inv => {
+        const own = reverted.filter(p => p.invoice_id === inv.id);
+        const cash = own.reduce((sum, p) => sum + Number(p.amount), 0);
+        const after = statuses.get(inv.id) ?? 'Not Paid';
+        return {
+          invoice_id: inv.id,
+          action: `Reverted ${own.length} payment${own.length === 1 ? '' : 's'} (₹${cash.toLocaleString('en-IN')}): ${inv.payment_status} → ${after}. Reason: ${reason}`,
+          metadata: { reason, before: inv.payment_status, after, invoiceNo: inv.invoice_no, reverted: own, bulk: true },
+        };
+      });
+      await tx.query(
+        `INSERT INTO audit_logs (user_id, action, invoice_id, metadata)
+         SELECT $1, r.action, r.invoice_id, r.metadata
+           FROM jsonb_to_recordset($2::jsonb) AS r(invoice_id uuid, action text, metadata jsonb)`,
+        [userId, JSON.stringify(auditRows)]
+      );
+
+      return {
+        reverted_invoices: targets.length,
+        reverted_payments: reverted.length,
+        skipped: uniqueIds.length - targets.length,
+        // Credit notes still cover part of these, so they cannot be Not Paid.
+        still_partial: [...statuses.values()].filter(s => s !== 'Not Paid').length,
+      };
+    });
+
+    if (!result) {
+      res.status(400).json({ error: 'Bad Request', message: 'None of the selected invoices have payments to revert' });
+      return;
+    }
+    res.json(result);
   } catch (err) {
     next(err);
   }

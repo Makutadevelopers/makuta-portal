@@ -28,3 +28,31 @@ export function revertPayments(invoiceId: string, reason: string): Promise<{ inv
     body: JSON.stringify({ reason }),
   });
 }
+
+export interface BulkRevertPreview {
+  invoices: number;
+  payments: number;
+  cash_total: number;
+  petty_cash_payments: number;
+  credit_note_invoices: number;
+  verified_refs: string[];
+  shared_refs: string[];
+}
+
+// Read-only: what bulk "Mark as Not Paid" would undo for these invoices.
+export function previewBulkRevert(ids: string[]): Promise<BulkRevertPreview> {
+  return apiFetch<BulkRevertPreview>('/invoices/bulk-revert-payments/preview', {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  });
+}
+
+// Reverse all payments on many invoices at once (HO only, all-or-nothing).
+export function bulkRevertPayments(ids: string[], reason: string): Promise<{
+  reverted_invoices: number; reverted_payments: number; skipped: number; still_partial: number;
+}> {
+  return apiFetch('/invoices/bulk-revert-payments', {
+    method: 'POST',
+    body: JSON.stringify({ ids, reason }),
+  });
+}
