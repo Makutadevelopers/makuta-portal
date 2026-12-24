@@ -43,6 +43,9 @@ export interface BulkPayAllocationInput {
   // the invoice, computed on the taxable base. Settles nothing; forms part
   // of the cheque total.
   gst_added_pct?: number;
+  // GST % already inside the invoice total (0–28), for invoices saved without
+  // a GST split. The server works out the basic value and saves the split.
+  included_gst_pct?: number;
 }
 
 export interface BulkPayInput {

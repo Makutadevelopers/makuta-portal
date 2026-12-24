@@ -2891,6 +2891,9 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
   // it settles nothing, it only increases the cheque total. Mirrors the
   // single-payment modal's "Add GST %" field (migration 052).
   const [gstAddedPcts, setGstAddedPcts] = useState<Record<string, string>>({});
+  // GST % already INSIDE the invoice total, asked only for invoices saved
+  // without a GST split. The basic value (and so TDS) is worked out from it.
+  const [includedGstPcts, setIncludedGstPcts] = useState<Record<string, string>>({});
   const [txnType, setTxnType] = useState('Cheque');
   const [txnRef, setTxnRef] = useState('');
   const [txnAmount, setTxnAmount] = useState('');
@@ -2906,19 +2909,34 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
     return Number(inv.balance ?? agingMap.get(inv.id)?.balance ?? inv.invoice_amount);
   }
 
-  function tdsBaseFor(inv: Invoice): number {
+  // True when the invoice carries no GST breakup, so its "basic value" is just
+  // the full invoice amount and TDS would be taken on any GST inside it.
+  // Mirrors lacksGstSplit in server/src/utils/gst.ts.
+  function lacksGstSplit(inv: Invoice): boolean {
+    const rates = Number(inv.cgst_pct) + Number(inv.sgst_pct) + Number(inv.igst_pct);
+    return rates === 0 && Number(inv.base_amount ?? inv.invoice_amount) === Number(inv.invoice_amount);
+  }
+
+  function clampPct(value: string | undefined, max: number): number {
+    return Math.max(0, Math.min(max, Number(value) || 0));
+  }
+
+  function includedGstPctFor(inv: Invoice): number {
+    return lacksGstSplit(inv) ? clampPct(includedGstPcts[inv.id], 28) : 0;
+  }
+
+  // Basic (pre-GST) value. Same rounding as splitInclusiveGst on the server.
+  function basicValue(inv: Invoice, includedPct: number): number {
+    if (includedPct > 0) return Math.round((Number(inv.invoice_amount) / (1 + includedPct / 100)) * 100) / 100;
     return Number(inv.base_amount ?? inv.invoice_amount);
   }
 
-  // True when the invoice carries no GST breakup, so its "basic value" is just
-  // the full invoice amount and TDS would be taken on any GST inside it.
-  function lacksGstSplit(inv: Invoice): boolean {
-    return tdsBaseFor(inv) >= Number(inv.invoice_amount);
+  function tdsBaseFor(inv: Invoice): number {
+    return basicValue(inv, includedGstPctFor(inv));
   }
 
   function tdsAmountFor(inv: Invoice): number {
-    const pct = Math.max(0, Math.min(10, Number(tdsPcts[inv.id]) || 0));
-    return Math.round(tdsBaseFor(inv) * pct) / 100;
+    return Math.round(tdsBaseFor(inv) * clampPct(tdsPcts[inv.id], 10)) / 100;
   }
 
   // GST added on top of the invoice — computed on the taxable base, matching
@@ -2953,11 +2971,23 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
   // (balance − withheld) so cash + TDS + GST-TDS lands exactly on the balance —
   // this is what keeps "allocation + TDS exceeds outstanding balance" from
   // firing when a user adds a withholding after the cash was pre-filled.
-  function setTdsPct(inv: Invoice, value: string) {
-    const tdsAmt = Math.round(tdsBaseFor(inv) * Math.max(0, Math.min(10, Number(value) || 0))) / 100;
-    const cash = Math.max(0, balanceFor(inv) - tdsAmt);
-    setTdsPcts(prev => ({ ...prev, [inv.id]: value }));
+  function refillCash(inv: Invoice, basic: number, tdsPct: number) {
+    const cash = Math.max(0, balanceFor(inv) - Math.round(basic * tdsPct) / 100);
     setAllocs(prev => ({ ...prev, [inv.id]: String(Number(cash.toFixed(2))) }));
+  }
+
+  function setTdsPct(inv: Invoice, value: string) {
+    setTdsPcts(prev => ({ ...prev, [inv.id]: value }));
+    refillCash(inv, tdsBaseFor(inv), clampPct(value, 10));
+  }
+
+  // GST inside the total changes the basic value, so TDS and the cash leg move
+  // with it. It also rules out adding GST on top, which would pay it twice.
+  function setIncludedGstPct(inv: Invoice, value: string) {
+    const pct = clampPct(value, 28);
+    setIncludedGstPcts(prev => ({ ...prev, [inv.id]: value }));
+    if (pct > 0) setGstAddedPcts(prev => ({ ...prev, [inv.id]: '' }));
+    refillCash(inv, basicValue(inv, pct), clampPct(tdsPcts[inv.id], 10));
   }
 
   // Added GST doesn't touch the cash allocation — it only raises the cheque
@@ -2998,6 +3028,7 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
         amount: Number(allocs[inv.id] || 0),
         tds_pct: Math.max(0, Math.min(10, Number(tdsPcts[inv.id]) || 0)),
         gst_added_pct: Math.max(0, Math.min(28, Number(gstAddedPcts[inv.id]) || 0)),
+        included_gst_pct: includedGstPctFor(inv) || undefined,
       }))
       .filter(a => a.amount > 0);
 
@@ -3095,7 +3126,7 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
                   <th className="text-right px-3 py-2 font-medium">Invoice Amt</th>
                   <th className="text-right px-3 py-2 font-medium">Balance</th>
                   <th className="text-right px-3 py-2 font-medium w-20">TDS %</th>
-                  <th className="text-right px-3 py-2 font-medium w-20">GST %</th>
+                  <th className="text-right px-3 py-2 font-medium w-20">Add GST %</th>
                   <th className="text-right px-3 py-2 font-medium w-36">Allocate (cash)</th>
                 </tr>
               </thead>
@@ -3109,7 +3140,19 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
                       <td className="px-3 py-2 font-medium text-gray-900">{inv.invoice_no}</td>
                       <td className="px-3 py-2 text-gray-700">{inv.vendor_name}</td>
                       <td className="px-3 py-2 text-gray-600">{inv.site}</td>
-                      <td className="px-3 py-2 text-right text-gray-700">{formatINR(Number(inv.invoice_amount))}</td>
+                      <td className="px-3 py-2 text-right text-gray-700">
+                        {formatINR(Number(inv.invoice_amount))}
+                        {lacksGstSplit(inv) && (
+                          <label className="mt-1 flex items-center justify-end gap-1 text-[11px] text-gray-500 whitespace-nowrap"
+                            title="This invoice was saved without a GST split. If the amount already includes GST, enter the rate: TDS is then taken on the basic value, and the split is saved on the invoice.">
+                            Includes GST %
+                            <input type="number" min="0" max="28" step="0.01" value={includedGstPcts[inv.id] ?? ''}
+                              onChange={e => setIncludedGstPct(inv, e.target.value)}
+                              placeholder="0"
+                              className="w-14 px-1.5 py-0.5 border border-gray-200 rounded-md text-xs text-right" />
+                          </label>
+                        )}
+                      </td>
                       <td className="px-3 py-2 text-right text-gray-700">{formatINR(bal)}</td>
                       <td className="px-3 py-2 text-right">
                         <input type="number" min="0" max="10" step="0.01" value={tdsPcts[inv.id] ?? ''}
@@ -3117,11 +3160,11 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
                           placeholder="0"
                           className="w-16 px-2 py-1 border border-gray-200 rounded-md text-sm text-right" />
                         {tds > 0 && (
-                          <div className="text-[11px] text-amber-700 mt-0.5" title="TDS withheld on base amount">
+                          <div className="text-[11px] text-amber-700 mt-0.5" title="TDS withheld on the basic (pre-GST) value">
                             −{formatINR(tds)}
-                            <div className="text-gray-500">on {formatINR(tdsBaseFor(inv))} basic</div>
-                            {lacksGstSplit(inv) && (
-                              <div className="text-red-600" title="This invoice was saved without a GST breakup, so TDS is on the full amount. If the amount includes GST, edit the invoice and enter its basic value and GST %.">No GST split</div>
+                            <div className="text-gray-500 whitespace-nowrap">on {formatINR(tdsBaseFor(inv))}</div>
+                            {lacksGstSplit(inv) && includedGstPctFor(inv) === 0 && (
+                              <div className="text-red-600" title="This invoice was saved without a GST split, so TDS is on the full amount. If the amount includes GST, enter the rate under Invoice Amt.">No GST split</div>
                             )}
                           </div>
                         )}
@@ -3129,8 +3172,10 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
                       <td className="px-3 py-2 text-right">
                         <input type="number" min="0" max="28" step="0.01" value={gstAddedPcts[inv.id] ?? ''}
                           onChange={e => setGstAddedPct(inv, e.target.value)}
+                          disabled={includedGstPctFor(inv) > 0}
+                          title={includedGstPctFor(inv) > 0 ? 'GST is already included in this invoice' : 'GST paid on top of the invoice amount'}
                           placeholder="0"
-                          className="w-16 px-2 py-1 border border-gray-200 rounded-md text-sm text-right" />
+                          className="w-16 px-2 py-1 border border-gray-200 rounded-md text-sm text-right disabled:bg-gray-100" />
                         {gstAdded > 0 && (
                           <div className="text-[11px] text-green-700 mt-0.5" title="GST added on top of the invoice — extra cash to the vendor, computed on the taxable base">+{formatINR(gstAdded)}</div>
                         )}

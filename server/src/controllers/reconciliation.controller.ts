@@ -16,6 +16,7 @@ import { z } from 'zod';
 import { query, withTransaction } from '../db/query';
 import { logAudit } from '../services/audit.service';
 import { paymentStatusCase } from '../services/payment.service';
+import { GstSplit, lacksGstSplit, splitInclusiveGst } from '../utils/gst';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format')
   .refine(v => !isNaN(new Date(v).getTime()), 'Invalid calendar date');
@@ -45,6 +46,10 @@ const bulkPaySchema = z.object({
     // NOT part of settlement, so it never counts toward the outstanding
     // balance; it DOES form part of the cheque / bank-transaction total.
     gst_added_pct: z.number().min(0).max(28).optional(),
+    // GST % already INSIDE the invoice total, for invoices saved without a GST
+    // split. The basic value is worked out from it and saved on the invoice,
+    // so TDS here and on any later payment uses the basic value.
+    included_gst_pct: z.number().min(0).max(28).optional(),
   })).min(1).max(200),
 }).refine(
   d => d.txn_type.trim().toLowerCase() === 'cash' || !!d.txn_ref?.trim(),
@@ -55,6 +60,10 @@ interface InvoiceRow {
   id: string;
   invoice_amount: string | number;
   base_amount: string | number | null;
+  cgst_pct: string | number;
+  sgst_pct: string | number;
+  igst_pct: string | number;
+  vendor_gstin: string | null;
   invoice_no: string;
   vendor_name: string;
   site: string;
@@ -83,6 +92,7 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
     // syncBankTxnForPayment, which only links cheque/NEFT/etc). Every other type
     // creates one row that all the payments link to.
     const isCash = data.txn_type.trim().toLowerCase() === 'cash';
+    const splitsSaved: { invoice: InvoiceRow; split: GstSplit }[] = [];
 
     const result = await withTransaction(async (tx) => {
       // IMPORTANT: withTransaction COMMITS on a normal return and only rolls
@@ -97,12 +107,15 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
         tdsPctVal: number; tdsAmount: number;
         gstTdsPctVal: number; gstTdsAmount: number;
         gstAddedPctVal: number; gstAddedAmount: number;
+        newSplit: GstSplit | null;
       }[] = [];
 
       for (const alloc of data.allocations) {
         const invoice = await tx.queryOne<InvoiceRow>(
-          `SELECT id, invoice_amount, base_amount, invoice_no, vendor_name, site, pushed, deleted_at
-           FROM invoices WHERE id = $1 FOR UPDATE`,
+          `SELECT i.id, i.invoice_amount, i.base_amount, i.cgst_pct, i.sgst_pct, i.igst_pct,
+                  i.invoice_no, i.vendor_name, i.site, i.pushed, i.deleted_at,
+                  (SELECT v.gstin FROM vendors v WHERE v.id = i.vendor_id) AS vendor_gstin
+           FROM invoices i WHERE i.id = $1 FOR UPDATE OF i`,
           [alloc.invoice_id]
         );
         if (!invoice) {
@@ -111,6 +124,23 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
         if (invoice.deleted_at) {
           return { status: 404, body: { error: 'Not Found', message: `Invoice ${invoice.invoice_no} has been deleted` } };
         }
+
+        const includedGstPct = alloc.included_gst_pct ?? 0;
+        if (includedGstPct > 0 && !lacksGstSplit(invoice)) {
+          return {
+            status: 409,
+            body: { error: 'Conflict', message: `Invoice ${invoice.invoice_no} already has a GST split. Refresh and try again.` },
+          };
+        }
+        if (includedGstPct > 0 && (alloc.gst_added_pct ?? 0) > 0) {
+          return {
+            status: 400,
+            body: { error: 'Bad Request', message: `Invoice ${invoice.invoice_no}: GST is already included in the total, so it can't also be added on top` },
+          };
+        }
+        const newSplit = includedGstPct > 0
+          ? splitInclusiveGst(Number(invoice.invoice_amount), includedGstPct, invoice.vendor_gstin)
+          : null;
 
         const sumRow = await tx.query<{ total: string; allocated: string }>(
           `SELECT
@@ -126,7 +156,7 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
         // invoice without cash changing hands — same rule as the single-payment
         // path. Computed on the pre-GST base_amount (sec 194C), frozen here.
         const tdsPctVal = Math.max(0, Math.min(10, alloc.tds_pct ?? 0));
-        const tdsBase = Number(invoice.base_amount ?? invoice.invoice_amount);
+        const tdsBase = newSplit?.baseAmount ?? Number(invoice.base_amount ?? invoice.invoice_amount);
         const tdsAmount = Math.round(tdsBase * tdsPctVal) / 100;
         // GST-TDS withheld on the same pre-GST base as TDS; also settles the
         // invoice without cash changing hands.
@@ -160,6 +190,7 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
           tdsPctVal, tdsAmount,
           gstTdsPctVal, gstTdsAmount,
           gstAddedPctVal, gstAddedAmount,
+          newSplit,
         });
       }
 
@@ -196,6 +227,15 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
       const paymentsOut: { invoice_id: string; amount: number; invoice_no: string }[] = [];
 
       for (const p of prepared) {
+        if (p.newSplit) {
+          await tx.query(
+            `UPDATE invoices SET base_amount = $2, cgst_pct = $3, sgst_pct = $4, igst_pct = $5, updated_at = NOW()
+             WHERE id = $1`,
+            [p.invoice.id, p.newSplit.baseAmount, p.newSplit.cgstPct, p.newSplit.sgstPct, p.newSplit.igstPct]
+          );
+          splitsSaved.push({ invoice: p.invoice, split: p.newSplit });
+        }
+
         await tx.query(
           `INSERT INTO payments (invoice_id, amount, payment_type, payment_ref, payment_date, bank, recorded_by, bank_txn_id, tds_pct, tds_amount, gst_tds_pct, gst_tds_amount, gst_added_pct, gst_added_amount)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
@@ -236,6 +276,26 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
       });
     } catch (err) {
       console.error('[audit] bulkPay audit log failed:', err);
+    }
+    for (const { invoice, split } of splitsSaved) {
+      await logAudit({
+        userId,
+        // "Edited invoice" prefix marks this as a human edit, which repair
+        // migrations must not overwrite.
+        action: `Edited invoice ${invoice.invoice_no}: GST split entered in Bulk Pay`,
+        invoiceId: invoice.id,
+        metadata: {
+          invoiceId: invoice.id,
+          before: {
+            base_amount: invoice.base_amount, cgst_pct: invoice.cgst_pct,
+            sgst_pct: invoice.sgst_pct, igst_pct: invoice.igst_pct,
+          },
+          after: {
+            base_amount: split.baseAmount, cgst_pct: split.cgstPct,
+            sgst_pct: split.sgstPct, igst_pct: split.igstPct,
+          },
+        },
+      });
     }
 
     res.status(201).json(body);
