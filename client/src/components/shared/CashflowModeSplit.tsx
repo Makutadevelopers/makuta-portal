@@ -1,8 +1,8 @@
-// Cashflow total split by how it was settled: online/bank, cash, petty cash and
+// Cashflow total split by how it was settled: online, cheque, cash, petty cash and
 // credit note. Sits above the category table on the Cashflow (Payments) tab.
 import { formatINR } from '../../utils/formatters';
 
-type SettlementMode = 'online' | 'cash' | 'petty_cash' | 'credit_note';
+type SettlementMode = 'online' | 'cheque' | 'cash' | 'petty_cash' | 'credit_note';
 
 export interface CashflowModeRow {
   month: string;
@@ -17,7 +17,8 @@ interface Props {
 }
 
 const MODES: { key: SettlementMode; label: string; hint?: string }[] = [
-  { key: 'online', label: 'Online / Bank', hint: 'incl. cheques' },
+  { key: 'online', label: 'Online', hint: 'NEFT, RTGS, IMPS, UPI' },
+  { key: 'cheque', label: 'Cheque' },
   { key: 'cash', label: 'Cash' },
   { key: 'petty_cash', label: 'Petty Cash' },
   { key: 'credit_note', label: 'Credit Note' },

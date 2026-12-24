@@ -13,7 +13,7 @@ interface PivotRow {
   total: number;
 }
 
-type SettlementMode = 'online' | 'cash' | 'petty_cash' | 'credit_note';
+type SettlementMode = 'online' | 'cheque' | 'cash' | 'petty_cash' | 'credit_note';
 
 interface ModeRow {
   month: string;
@@ -104,15 +104,16 @@ export async function getCashflow(req: Request, res: Response, next: NextFunctio
     // the credit) stands in for it.
     const rawLabelExpr = byVendor ? 'COALESCE(v.name, i.vendor_name)' : 'i.purpose';
     const outerLabelExpr = byVendor ? 'MAX(raw_label)' : 'grp';
-    // Everything that isn't cash or petty cash moved through the bank (cheque,
-    // NEFT, RTGS, IMPS, UPI), so 'online' is the catch-all. That guarantees the
-    // four modes always add up to the cashflow total.
+    // Everything that isn't cheque, cash or petty cash is a bank transfer (NEFT,
+    // RTGS, IMPS, UPI), so 'online' is the catch-all. That guarantees the modes
+    // always add up to the cashflow total.
     const settlements = `
          SELECT
            TO_CHAR(COALESCE(p.payment_month, p.payment_date), 'YYYY-MM') AS month,
            ${groupExpr} AS grp,
            ${rawLabelExpr} AS raw_label,
            CASE LOWER(TRIM(p.payment_type))
+             WHEN 'cheque' THEN 'cheque'
              WHEN 'cash' THEN 'cash'
              WHEN 'petty_cash' THEN 'petty_cash'
              ELSE 'online'
