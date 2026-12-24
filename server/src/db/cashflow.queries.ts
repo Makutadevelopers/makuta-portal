@@ -28,10 +28,8 @@ export interface ModeRow {
   total: number;
 }
 
-/** One month's movement in or out of a running balance. */
-export interface MovementRow {
+export interface MonthAmountRow {
   month: string;
-  kind: string;
   total: number;
 }
 
@@ -121,9 +119,9 @@ function buildSource({ site, category, vendor, allowedSites }: CashflowFilters):
 // payments (cash/cheque/NEFT/RTGS/IMPS/UPI/petty_cash all live in one
 // `payments` table regardless of type, so no type filter is needed here)
 // and credit note allocations, which settle part of an invoice without any
-// money moving and previously fell out of this total entirely. A credit
-// note has no payment_date of its own, so allocated_at (when HO applied
-// the credit) stands in for it.
+// money moving and previously fell out of this total entirely. An allocation
+// counts in the month of its credit note's own date, not the day it was applied,
+// so the allocated and unallocated parts of a credit note stay in one month.
 //
 // Everything that isn't cheque, cash or petty cash is a bank transfer (NEFT,
 // RTGS, IMPS, UPI), so 'online' is the catch-all. That guarantees the modes
@@ -159,7 +157,7 @@ function settlementsSql({ whereClause, vendorJoin, groupExpr, labelExpr }: Cashf
          ${whereClause}
          UNION ALL
          SELECT
-           TO_CHAR(cna.allocated_at, 'YYYY-MM') AS month,
+           TO_CHAR(cn.cn_date, 'YYYY-MM') AS month,
            ${groupExpr} AS grp,
            ${labelExpr} AS raw_label,
            'credit_note' AS mode,
@@ -167,7 +165,7 @@ function settlementsSql({ whereClause, vendorJoin, groupExpr, labelExpr }: Cashf
            cna.id AS id,
            NULL AS payment_type,
            cn.cn_no AS payment_ref,
-           TO_CHAR(cna.allocated_at, 'YYYY-MM-DD') AS paid_on,
+           TO_CHAR(cn.cn_date, 'YYYY-MM-DD') AS paid_on,
            ${invoiceColumns}
          FROM credit_note_allocations cna
          JOIN credit_notes cn ON cn.id = cna.credit_note_id
@@ -217,7 +215,7 @@ export function getCashflowModeTotals(filters: CashflowFilters): Promise<ModeRow
   );
 }
 
-/** Site conditions shared by the balance queries, whose tables carry `site` directly. */
+/** Site conditions shared by the queries below, whose tables carry `site` directly. */
 function siteScope({ site, allowedSites }: CashflowFilters, column: string): { sql: string; params: (string | string[])[] } {
   const params: (string | string[])[] = [];
   let sql = '';
@@ -233,53 +231,42 @@ function siteScope({ site, allowedSites }: CashflowFilters, column: string): { s
 }
 
 /**
- * Every credit note by its own date ('received') and every allocation by the
- * date it was applied ('allocated'). Received − allocated = unallocated credit.
- * Scoped on the credit note's site, so balances agree with the Credit Notes page.
+ * What is still unallocated on each month's credit notes, by credit note date.
+ * Allocations are in the settlements above under that same date, so the two add
+ * up to the full value of the credit notes.
  */
-export function getCreditNoteMovements(filters: CashflowFilters): Promise<MovementRow[]> {
+export function getUnallocatedCreditNotes(filters: CashflowFilters): Promise<MonthAmountRow[]> {
   const { sql, params } = siteScope(filters, 'cn.site');
   let where = `cn.deleted_at IS NULL${sql}`;
   if (filters.vendor) {
     params.push(filters.vendor);
     where += ` AND LOWER(TRIM(cn.vendor_name)) = LOWER(TRIM($${params.length}))`;
   }
-  return query<MovementRow>(
-    `SELECT TO_CHAR(cn.cn_date, 'YYYY-MM') AS month, 'received' AS kind, SUM(cn.total_amount) AS total
+  return query<MonthAmountRow>(
+    `SELECT TO_CHAR(cn.cn_date, 'YYYY-MM') AS month,
+            SUM(cn.total_amount - COALESCE(a.allocated, 0)) AS total
        FROM credit_notes cn
+       LEFT JOIN (
+         SELECT credit_note_id, SUM(allocated_amount) AS allocated
+           FROM credit_note_allocations
+          GROUP BY credit_note_id
+       ) a ON a.credit_note_id = cn.id
       WHERE ${where}
       GROUP BY 1
-     UNION ALL
-     SELECT TO_CHAR(a.allocated_at, 'YYYY-MM') AS month, 'allocated' AS kind, SUM(a.allocated_amount) AS total
-       FROM credit_note_allocations a
-       JOIN credit_notes cn ON cn.id = a.credit_note_id
-      WHERE ${where}
-      GROUP BY 1
-     ORDER BY 1, 2`,
+      ORDER BY 1`,
     params
   );
 }
 
-/**
- * Petty cash given to sites ('received') and spent from it, split into bills
- * paid ('bills') and everything else ('other'). Received − bills − other = the
- * same balance the Petty Cash page shows.
- */
-export function getPettyCashMovements(filters: CashflowFilters): Promise<MovementRow[]> {
+/** Petty cash handed to sites, by the date it was given. */
+export function getPettyCashReceived(filters: CashflowFilters): Promise<MonthAmountRow[]> {
   const { sql, params } = siteScope(filters, 'site');
-  return query<MovementRow>(
-    `SELECT TO_CHAR(given_on, 'YYYY-MM') AS month, 'received' AS kind, SUM(amount) AS total
+  return query<MonthAmountRow>(
+    `SELECT TO_CHAR(given_on, 'YYYY-MM') AS month, SUM(amount) AS total
        FROM petty_cash_disbursements
       WHERE deleted_at IS NULL${sql}
       GROUP BY 1
-     UNION ALL
-     SELECT TO_CHAR(spent_on, 'YYYY-MM') AS month,
-            CASE WHEN invoice_id IS NOT NULL THEN 'bills' ELSE 'other' END AS kind,
-            SUM(amount) AS total
-       FROM petty_cash_expenses
-      WHERE deleted_at IS NULL${sql}
-      GROUP BY 1, 2
-     ORDER BY 1, 2`,
+      ORDER BY 1`,
     params
   );
 }

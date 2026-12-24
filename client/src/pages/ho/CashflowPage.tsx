@@ -2,12 +2,13 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSites } from '../../hooks/useSites';
 import { apiFetch } from '../../api/client';
 import { formatINR } from '../../utils/formatters';
+import { cashflowExtras } from '../../utils/cashflow';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
 import CashflowAmount from '../../components/shared/CashflowAmount';
 import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
 import { useCashflowView } from '../../hooks/useCashflowView';
-import { CashflowDrill, CashflowMovement } from '../../types/cashflow';
+import { CashflowDrill, MonthAmount } from '../../types/cashflow';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 
@@ -21,8 +22,8 @@ interface CashflowResponse {
   expenditure: PivotRow[];
   cashflow: PivotRow[];
   cashflowByMode?: CashflowModeRow[];
-  creditNotes?: CashflowMovement[] | null;
-  pettyCash?: CashflowMovement[] | null;
+  creditNotesUnallocated?: MonthAmount[] | null;
+  pettyCashReceived?: MonthAmount[] | null;
 }
 
 // Default to the latest 6 months — wider periods make the table hard to scan
@@ -83,15 +84,14 @@ export default function CashflowPage() {
 
   const rows = activeTab === 'expenditure' ? data.expenditure : data.cashflow;
 
+  // Credit notes and petty cash that count in the total without an invoice.
+  const extras = useMemo(() => (activeTab === 'cashflow' ? cashflowExtras(data) : []), [activeTab, data]);
+
   const months = useMemo(() => {
     const set = new Set(rows.map(r => r.month));
-    // Months with only credit note / petty cash movement still need a column,
-    // otherwise the balances would jump with nothing on screen to explain it.
-    if (activeTab === 'cashflow') {
-      for (const r of [...(data.creditNotes ?? []), ...(data.pettyCash ?? [])]) set.add(r.month);
-    }
+    for (const e of extras) for (const m of e.byMonth.keys()) set.add(m);
     return Array.from(set).sort();
-  }, [rows, activeTab, data.creditNotes, data.pettyCash]);
+  }, [rows, extras]);
 
   // The columns actually rendered: latest N months by default, all when the
   // user clicks "Show older". `months` is YYYY-MM ascending, so .slice(-N)
@@ -109,8 +109,9 @@ export default function CashflowPage() {
       if (!map.has(r.purpose)) map.set(r.purpose, new Map());
       map.get(r.purpose)!.set(r.month, (map.get(r.purpose)!.get(r.month) ?? 0) + Number(r.total));
     }
+    for (const e of extras) map.set(e.label, e.byMonth);
     return map;
-  }, [rows]);
+  }, [rows, extras]);
 
   function monthLabel(ym: string): string {
     const [y, m] = ym.split('-');
@@ -118,7 +119,9 @@ export default function CashflowPage() {
     return `${names[parseInt(m, 10) - 1]} ${y.slice(2)}`;
   }
 
-  const cats = Array.from(pivot.keys()).sort();
+  // Rows without an invoice go last, after the real categories.
+  const extraLabels = extras.map(e => e.label);
+  const cats = [...Array.from(pivot.keys()).filter(c => !extraLabels.includes(c)).sort(), ...extraLabels];
   // Totals computed over the visible columns so they sum to the on-screen Total.
   const totals = visibleMonths.map(m => cats.reduce((s, c) => s + (pivot.get(c)?.get(m) ?? 0), 0));
   const grandTotal = totals.reduce((s, v) => s + v, 0);
@@ -201,8 +204,7 @@ export default function CashflowPage() {
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
             <CashflowModeSplit
               rows={data.cashflowByMode}
-              creditNotes={data.creditNotes}
-              pettyCash={data.pettyCash}
+              extras={extras}
               months={visibleMonths}
               monthLabel={monthLabel}
               onDrill={setDrill}
@@ -253,12 +255,12 @@ export default function CashflowPage() {
                           const v = row.get(m) ?? 0;
                           return (
                             <td key={m} className="px-4 py-3 text-right text-gray-700 whitespace-nowrap border-t border-gray-50">
-                              {v > 0 ? <CashflowAmount onClick={drillInto({ from: m, to: m, group: c }, v)}>{formatINR(v)}</CashflowAmount> : '—'}
+                              {v !== 0 ? <CashflowAmount onClick={extraLabels.includes(c) ? undefined : drillInto({ from: m, to: m, group: c }, v)}>{formatINR(v)}</CashflowAmount> : '—'}
                             </td>
                           );
                         })}
                         <td className="px-4 pl-6 py-3 text-right font-semibold text-gray-900 whitespace-nowrap sticky right-0 bg-white z-10 border-l border-t border-gray-100">
-                          <CashflowAmount onClick={drillInto({ ...allMonths, group: c }, rowTotal)}>{formatINR(rowTotal)}</CashflowAmount>
+                          <CashflowAmount onClick={extraLabels.includes(c) ? undefined : drillInto({ ...allMonths, group: c }, rowTotal)}>{formatINR(rowTotal)}</CashflowAmount>
                         </td>
                       </tr>
                     );
@@ -299,6 +301,7 @@ export default function CashflowPage() {
         <CashflowPaymentsModal
           drill={drill}
           filters={{ site: fSite, category: fCategory }}
+          extras={extras}
           monthLabel={monthLabel}
           onClose={closeDrill}
           onLeave={() => saveView({ tab: activeTab, site: fSite, category: fCategory, showAllMonths, drill })}

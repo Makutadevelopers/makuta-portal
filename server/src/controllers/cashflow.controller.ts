@@ -2,7 +2,7 @@
 // GET /api/cashflow?site=All&category=All&vendor= — ho + mgmt + project_manager
 // Returns expenditure (by invoice_date month), cashflow (by payment_date month)
 // and cashflowByMode (the same cashflow split by how it was settled), plus the
-// credit note and petty cash movements that make up their running balances.
+// unallocated credit notes and petty cash received that also count in the total.
 // Those two are null when they don't apply to the filters or the caller's role.
 //
 // GET /api/cashflow/payments?from=YYYY-MM&to=YYYY-MM&mode=&group= (+ the filters above)
@@ -15,8 +15,8 @@ import {
   CashflowFilters,
   SETTLEMENT_MODES,
   getCashflowModeTotals,
-  getCreditNoteMovements,
-  getPettyCashMovements,
+  getUnallocatedCreditNotes,
+  getPettyCashReceived,
   getCashflowTotals,
   getExpenditureTotals,
   listCashflowPayments,
@@ -58,15 +58,15 @@ export async function getCashflow(req: Request, res: Response, next: NextFunctio
     const noCategory = filters.category === 'All';
     const showPettyCash = noCategory && !filters.vendor && req.user?.role !== 'mgmt';
 
-    const [expenditure, cashflow, cashflowByMode, creditNotes, pettyCash] = await Promise.all([
+    const [expenditure, cashflow, cashflowByMode, creditNotesUnallocated, pettyCashReceived] = await Promise.all([
       getExpenditureTotals(filters),
       getCashflowTotals(filters),
       getCashflowModeTotals(filters),
-      noCategory ? getCreditNoteMovements(filters) : null,
-      showPettyCash ? getPettyCashMovements(filters) : null,
+      noCategory ? getUnallocatedCreditNotes(filters) : null,
+      showPettyCash ? getPettyCashReceived(filters) : null,
     ]);
 
-    res.json({ expenditure, cashflow, cashflowByMode, creditNotes, pettyCash });
+    res.json({ expenditure, cashflow, cashflowByMode, creditNotesUnallocated, pettyCashReceived });
   } catch (err) {
     next(err);
   }
