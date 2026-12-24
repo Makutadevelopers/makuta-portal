@@ -6,7 +6,6 @@ import { useAuth } from '../../hooks/useAuth';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
-import CashflowBalances from '../../components/shared/CashflowBalances';
 import CashflowAmount from '../../components/shared/CashflowAmount';
 import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
 import { useCashflowView } from '../../hooks/useCashflowView';
@@ -176,10 +175,14 @@ export default function MgmtCashflow() {
           </div>
 
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
-            <CashflowModeSplit rows={data.cashflowByMode} months={months} monthLabel={monthLabel} onDrill={setDrill} />
-          )}
-          {activeTab === 'cashflow' && !isEmpty && (
-            <CashflowBalances creditNotes={data.creditNotes} pettyCash={data.pettyCash} months={months} monthLabel={monthLabel} />
+            <CashflowModeSplit
+              rows={data.cashflowByMode}
+              creditNotes={data.creditNotes}
+              pettyCash={data.pettyCash}
+              months={months}
+              monthLabel={monthLabel}
+              onDrill={setDrill}
+            />
           )}
 
           <div className="bg-white rounded-xl border border-gray-100 overflow-x-auto max-h-[70vh] overflow-y-auto relative

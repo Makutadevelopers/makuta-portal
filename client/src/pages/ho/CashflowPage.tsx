@@ -4,7 +4,6 @@ import { apiFetch } from '../../api/client';
 import { formatINR } from '../../utils/formatters';
 import AppShell from '../../components/layout/AppShell';
 import CashflowModeSplit, { type CashflowModeRow } from '../../components/shared/CashflowModeSplit';
-import CashflowBalances from '../../components/shared/CashflowBalances';
 import CashflowAmount from '../../components/shared/CashflowAmount';
 import CashflowPaymentsModal from '../../components/shared/CashflowPaymentsModal';
 import { useCashflowView } from '../../hooks/useCashflowView';
@@ -200,10 +199,14 @@ export default function CashflowPage() {
           )}
 
           {activeTab === 'cashflow' && !isEmpty && data.cashflowByMode && (
-            <CashflowModeSplit rows={data.cashflowByMode} months={visibleMonths} monthLabel={monthLabel} onDrill={setDrill} />
-          )}
-          {activeTab === 'cashflow' && !isEmpty && (
-            <CashflowBalances creditNotes={data.creditNotes} pettyCash={data.pettyCash} months={visibleMonths} monthLabel={monthLabel} />
+            <CashflowModeSplit
+              rows={data.cashflowByMode}
+              creditNotes={data.creditNotes}
+              pettyCash={data.pettyCash}
+              months={visibleMonths}
+              monthLabel={monthLabel}
+              onDrill={setDrill}
+            />
           )}
 
           {/* Pivot table.
