@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { query, queryOne, withTransaction } from '../db/query';
 import { logAudit } from '../services/audit.service';
 import { paymentStatusCase } from '../services/payment.service';
+import { draftedAmount, draftNote } from '../db/paymentDraft.queries';
 import { isSiteScoped, userHasSite } from '../middleware/auth';
 import { normaliseSiteName } from '../utils/sites';
 
@@ -484,11 +485,12 @@ export async function createExpense(req: Request, res: Response, next: NextFunct
         );
         const alreadyPaid = Number(sumRow?.paid ?? 0);
         const allocated   = Number(sumRow?.allocated ?? 0);
-        const invBalance  = Number(inv.invoice_amount) - alreadyPaid - allocated;
+        const drafted     = await draftedAmount(tx, data.invoice_id);
+        const invBalance  = Number(inv.invoice_amount) - alreadyPaid - allocated - drafted;
         if (data.amount > invBalance) {
           return { status: 400 as const, body: {
             error: 'Bad Request',
-            message: `Payment of ₹${data.amount.toLocaleString('en-IN')} exceeds outstanding invoice balance of ₹${invBalance.toLocaleString('en-IN')}`,
+            message: `Payment of ₹${data.amount.toLocaleString('en-IN')} exceeds outstanding invoice balance of ₹${invBalance.toLocaleString('en-IN')}${draftNote(drafted)}`,
           } };
         }
 
@@ -645,11 +647,12 @@ export async function updateExpense(req: Request, res: Response, next: NextFunct
              COALESCE((SELECT SUM(allocated_amount) FROM credit_note_allocations WHERE invoice_id = $1), 0)::TEXT AS allocated`,
           [existing.invoice_id, existing.payment_id]
         );
-        const invBalance = Number(inv.invoice_amount) - Number(sumRow?.paid ?? 0) - Number(sumRow?.allocated ?? 0);
+        const drafted = await draftedAmount(tx, existing.invoice_id);
+        const invBalance = Number(inv.invoice_amount) - Number(sumRow?.paid ?? 0) - Number(sumRow?.allocated ?? 0) - drafted;
         if (data.amount > invBalance) {
           return { status: 400 as const, body: {
             error: 'Bad Request',
-            message: `Payment of ₹${data.amount.toLocaleString('en-IN')} exceeds outstanding invoice balance of ₹${invBalance.toLocaleString('en-IN')}`,
+            message: `Payment of ₹${data.amount.toLocaleString('en-IN')} exceeds outstanding invoice balance of ₹${invBalance.toLocaleString('en-IN')}${draftNote(drafted)}`,
           } };
         }
 

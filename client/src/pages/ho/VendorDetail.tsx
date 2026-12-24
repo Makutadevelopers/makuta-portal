@@ -982,6 +982,7 @@ export default function VendorDetail() {
           balance={Number(payInvoice.balance)}
           onClose={() => setPayInvoice(null)}
           onSaved={() => { setPayInvoice(null); notify('Payment recorded'); reload(); }}
+          onDraftSaved={() => { setPayInvoice(null); notify('Draft payment saved'); }}
         />
       )}
 

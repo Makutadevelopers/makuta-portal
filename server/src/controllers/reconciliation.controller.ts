@@ -15,13 +15,14 @@ import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { query, withTransaction } from '../db/query';
 import { logAudit } from '../services/audit.service';
-import { paymentStatusCase } from '../services/payment.service';
+import { paymentStatusCase, resyncBankTxnAmount } from '../services/payment.service';
+import { draftedAmount, draftNote, findBankTxn, markBankTxnVerified } from '../db/paymentDraft.queries';
 import { GstSplit, lacksGstSplit, splitInclusiveGst } from '../utils/gst';
 
-const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format')
+export const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format')
   .refine(v => !isNaN(new Date(v).getTime()), 'Invalid calendar date');
 
-const bulkPaySchema = z.object({
+export const bulkPayFields = z.object({
   txn_type: z.string().min(1).max(50),
   // Optional here, required only for non-Cash (refine below): Cash payments carry
   // no cheque / transaction reference, mirroring the single-payment schema.
@@ -51,7 +52,9 @@ const bulkPaySchema = z.object({
     // so TDS here and on any later payment uses the basic value.
     included_gst_pct: z.number().min(0).max(28).optional(),
   })).min(1).max(200),
-}).refine(
+});
+
+const bulkPaySchema = bulkPayFields.refine(
   d => d.txn_type.trim().toLowerCase() === 'cash' || !!d.txn_ref?.trim(),
   { path: ['txn_ref'], message: 'Cheque / transaction reference is required for non-Cash payments' },
 );
@@ -83,189 +86,258 @@ interface BankTxnRow {
   created_at: string;
 }
 
+type BulkPayData = z.infer<typeof bulkPayFields>;
+type Tx = Parameters<Parameters<typeof withTransaction>[0]>[0];
+interface Failure { ok: false; status: number; body: { error: string; message: string } }
+
+interface PreparedAllocation {
+  invoice: InvoiceRow;
+  amount: number;
+  tdsPctVal: number; tdsAmount: number;
+  gstTdsPctVal: number; gstTdsAmount: number;
+  gstAddedPctVal: number; gstAddedAmount: number;
+  newSplit: GstSplit | null;
+}
+
+/**
+ * Pass 1 of a bulk payment: lock and validate every allocation, write nothing.
+ * Shared by Bulk Pay, saving a draft and submitting one (`exceptDraftId`).
+ */
+export async function prepareBulkPayment(
+  tx: Tx,
+  data: BulkPayData,
+  exceptDraftId: string | null = null,
+): Promise<Failure | { ok: true; prepared: PreparedAllocation[] }> {
+  // IMPORTANT: withTransaction COMMITS on a normal return and only rolls
+  // back when the callback throws. So nothing may be written until every
+  // allocation has passed validation — otherwise a failure on invoice N
+  // would still commit the bank transaction and invoices 1..N-1's payments
+  // while the caller is told the request failed. Hence two passes:
+  // pass 1 validates only, pass 2 writes.
+  const prepared: PreparedAllocation[] = [];
+
+  for (const alloc of data.allocations) {
+    const invoice = await tx.queryOne<InvoiceRow>(
+      `SELECT i.id, i.invoice_amount, i.base_amount, i.cgst_pct, i.sgst_pct, i.igst_pct,
+              i.invoice_no, i.vendor_name, i.site, i.pushed, i.deleted_at,
+              (SELECT v.gstin FROM vendors v WHERE v.id = i.vendor_id) AS vendor_gstin
+       FROM invoices i WHERE i.id = $1 FOR UPDATE OF i`,
+      [alloc.invoice_id]
+    );
+    if (!invoice) {
+      return { ok: false, status: 404, body: { error: 'Not Found', message: `Invoice ${alloc.invoice_id} not found` } };
+    }
+    if (invoice.deleted_at) {
+      return { ok: false, status: 404, body: { error: 'Not Found', message: `Invoice ${invoice.invoice_no} has been deleted` } };
+    }
+
+    const includedGstPct = alloc.included_gst_pct ?? 0;
+    if (includedGstPct > 0 && !lacksGstSplit(invoice)) {
+      return {
+        ok: false,
+        status: 409,
+        body: { error: 'Conflict', message: `Invoice ${invoice.invoice_no} already has a GST split. Refresh and try again.` },
+      };
+    }
+    if (includedGstPct > 0 && (alloc.gst_added_pct ?? 0) > 0) {
+      return {
+        ok: false,
+        status: 400,
+        body: { error: 'Bad Request', message: `Invoice ${invoice.invoice_no}: GST is already included in the total, so it can't also be added on top` },
+      };
+    }
+    const newSplit = includedGstPct > 0
+      ? splitInclusiveGst(Number(invoice.invoice_amount), includedGstPct, invoice.vendor_gstin)
+      : null;
+
+    const sumRow = await tx.query<{ total: string; allocated: string }>(
+      `SELECT
+         COALESCE((SELECT SUM(amount + tds_amount + gst_tds_amount) FROM payments WHERE invoice_id = $1), 0)::TEXT AS total,
+         COALESCE((SELECT SUM(allocated_amount) FROM credit_note_allocations WHERE invoice_id = $1), 0)::TEXT AS allocated`,
+      [alloc.invoice_id]
+    );
+    const alreadyPaid = Number(sumRow[0]?.total ?? 0);
+    const allocatedCredits = Number(sumRow[0]?.allocated ?? 0);
+    const drafted = await draftedAmount(tx, invoice.id, exceptDraftId);
+    const balance = Number(invoice.invoice_amount) - alreadyPaid - allocatedCredits - drafted;
+
+    // TDS is withheld on top of the cash allocation and settles part of the
+    // invoice without cash changing hands — same rule as the single-payment
+    // path. Computed on the pre-GST base_amount (sec 194C), frozen here.
+    const tdsPctVal = Math.max(0, Math.min(10, alloc.tds_pct ?? 0));
+    const tdsBase = newSplit?.baseAmount ?? Number(invoice.base_amount ?? invoice.invoice_amount);
+    const tdsAmount = Math.round(tdsBase * tdsPctVal) / 100;
+    // GST-TDS withheld on the same pre-GST base as TDS; also settles the
+    // invoice without cash changing hands.
+    const gstTdsPctVal = Math.max(0, Math.min(10, alloc.gst_tds_pct ?? 0));
+    const gstTdsAmount = Math.round(tdsBase * gstTdsPctVal) / 100;
+    // GST added at payment — extra cash to the vendor, computed on the base
+    // the taxable base (identical rule to the single-payment path).
+    // Deliberately excluded from the balance check below: it settles
+    // nothing, it's simply more money leaving the bank.
+    const gstAddedPctVal = Math.max(0, Math.min(28, alloc.gst_added_pct ?? 0));
+    const gstAddedAmount = Math.round(tdsBase * gstAddedPctVal) / 100;
+
+    // Cash + TDS + GST-TDS together must fit inside the outstanding
+    // balance (added GST is excluded — it isn't settlement).
+    if (alloc.amount + tdsAmount + gstTdsAmount > balance + 0.009) {
+      const withheldParts = [
+        tdsAmount > 0 ? `TDS ₹${tdsAmount.toLocaleString('en-IN')}` : null,
+        gstTdsAmount > 0 ? `GST-TDS ₹${gstTdsAmount.toLocaleString('en-IN')}` : null,
+      ].filter(Boolean).join(' + ');
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          error: 'Bad Request',
+          message: `Allocation of ₹${alloc.amount.toLocaleString('en-IN')}${withheldParts ? ` + ${withheldParts}` : ''} for invoice ${invoice.invoice_no} exceeds outstanding balance of ₹${balance.toLocaleString('en-IN')}${draftNote(drafted)}`,
+        },
+      };
+    }
+
+    prepared.push({
+      invoice, amount: alloc.amount,
+      tdsPctVal, tdsAmount,
+      gstTdsPctVal, gstTdsAmount,
+      gstAddedPctVal, gstAddedAmount,
+      newSplit,
+    });
+  }
+
+  // Cheque total = cash legs + any GST added on top. Added GST is real
+  // money leaving the bank, so the instrument has to cover it (migration
+  // 052). With no added GST this reduces to the old cash-only tally, so
+  // existing callers are unaffected. ₹1 tolerance for paise rounding.
+  const chequeTotal = prepared.reduce((s, p) => s + p.amount + p.gstAddedAmount, 0);
+  if (Math.abs(chequeTotal - data.txn_amount) >= 1) {
+    const addedTotal = prepared.reduce((s, p) => s + p.gstAddedAmount, 0);
+    return {
+      ok: false,
+      status: 400,
+      body: {
+        error: 'Bad Request',
+        message: `Allocations total ₹${chequeTotal.toLocaleString('en-IN')}${addedTotal > 0 ? ` (cash + GST added ₹${addedTotal.toLocaleString('en-IN')})` : ''} does not match cheque / transaction amount ₹${data.txn_amount.toLocaleString('en-IN')}`,
+      },
+    };
+  }
+
+  return { ok: true, prepared };
+}
+
+interface SavedSplit { invoice: InvoiceRow; split: GstSplit }
+
+/** Pass 2: write the bank transaction, payments and invoice statuses. */
+export async function writeBulkPayment(
+  tx: Tx,
+  data: BulkPayData,
+  prepared: PreparedAllocation[],
+  userId: string,
+  opts: { bankConfirmed?: boolean } = {},
+) {
+  // ── Pass 2: everything validated, now write ──────────────────────────
+  // Cash isn't a bank instrument, so it gets no bank_transactions row (mirrors
+  // syncBankTxnForPayment, which only links cheque/NEFT/etc). Every other type
+  // creates one row that all the payments link to.
+  const isCash = data.txn_type.trim().toLowerCase() === 'cash';
+  const splitsSaved: SavedSplit[] = [];
+  // A confirmed draft may be one share of a cheque that is already recorded:
+  // join that cheque rather than listing it twice on Bank Reconciliation.
+  const existing = opts.bankConfirmed && !isCash && data.txn_ref
+    ? await findBankTxn(tx, { txn_type: data.txn_type, txn_ref: data.txn_ref, bank: data.bank ?? null, txn_date: data.txn_date })
+    : null;
+  let txn: BankTxnRow | null = null;
+  if (!isCash && !existing) {
+    txn = await tx.queryOne<BankTxnRow>(
+      `INSERT INTO bank_transactions (txn_type, txn_ref, txn_amount, txn_date, bank, remarks, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [data.txn_type, data.txn_ref, data.txn_amount, data.txn_date, data.bank ?? null, data.remarks ?? null, userId]
+    );
+    if (!txn) throw new Error('Failed to create bank transaction');
+  }
+
+  const paymentsOut: { invoice_id: string; amount: number; invoice_no: string }[] = [];
+
+  for (const p of prepared) {
+    if (p.newSplit) {
+      await tx.query(
+        `UPDATE invoices SET base_amount = $2, cgst_pct = $3, sgst_pct = $4, igst_pct = $5, updated_at = NOW()
+         WHERE id = $1`,
+        [p.invoice.id, p.newSplit.baseAmount, p.newSplit.cgstPct, p.newSplit.sgstPct, p.newSplit.igstPct]
+      );
+      splitsSaved.push({ invoice: p.invoice, split: p.newSplit });
+    }
+
+    await tx.query(
+      `INSERT INTO payments (invoice_id, amount, payment_type, payment_ref, payment_date, bank, recorded_by, bank_txn_id, tds_pct, tds_amount, gst_tds_pct, gst_tds_amount, gst_added_pct, gst_added_amount)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+      [p.invoice.id, p.amount, data.txn_type,
+       isCash ? null : (data.txn_ref ?? null), data.txn_date,
+       isCash ? null : (data.bank ?? null), userId, existing?.id ?? txn?.id ?? null,
+       p.tdsPctVal, p.tdsAmount, p.gstTdsPctVal, p.gstTdsAmount,
+       p.gstAddedPctVal, p.gstAddedAmount]
+    );
+
+    await tx.query(
+      `UPDATE invoices
+       SET payment_status = ${paymentStatusCase('invoices')},
+           updated_at = NOW()
+       WHERE id = $1`,
+      [p.invoice.id]
+    );
+
+    paymentsOut.push({ invoice_id: p.invoice.id, amount: p.amount, invoice_no: p.invoice.invoice_no });
+  }
+
+  if (existing) await resyncBankTxnAmount(tx, existing.id);
+  else if (txn && opts.bankConfirmed) await markBankTxnVerified(tx, txn.id, userId);
+
+  return { txn, allocations: paymentsOut, splitsSaved };
+}
+
+export async function auditGstSplits(splitsSaved: SavedSplit[], userId: string): Promise<void> {
+  for (const { invoice, split } of splitsSaved) {
+    await logAudit({
+      userId,
+      // "Edited invoice" prefix marks this as a human edit, which repair
+      // migrations must not overwrite.
+      action: `Edited invoice ${invoice.invoice_no}: GST split entered in Bulk Pay`,
+      invoiceId: invoice.id,
+      metadata: {
+        invoiceId: invoice.id,
+        before: {
+          base_amount: invoice.base_amount, cgst_pct: invoice.cgst_pct,
+          sgst_pct: invoice.sgst_pct, igst_pct: invoice.igst_pct,
+        },
+        after: {
+          base_amount: split.baseAmount, cgst_pct: split.cgstPct,
+          sgst_pct: split.sgstPct, igst_pct: split.igstPct,
+        },
+      },
+    });
+  }
+}
+
 export async function bulkPay(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const data = bulkPaySchema.parse(req.body);
     const { id: userId } = req.user!;
 
-    // Cash isn't a bank instrument, so it gets no bank_transactions row (mirrors
-    // syncBankTxnForPayment, which only links cheque/NEFT/etc). Every other type
-    // creates one row that all the payments link to.
     const isCash = data.txn_type.trim().toLowerCase() === 'cash';
-    const splitsSaved: { invoice: InvoiceRow; split: GstSplit }[] = [];
 
     const result = await withTransaction(async (tx) => {
-      // IMPORTANT: withTransaction COMMITS on a normal return and only rolls
-      // back when the callback throws. So nothing may be written until every
-      // allocation has passed validation — otherwise a failure on invoice N
-      // would still commit the bank transaction and invoices 1..N-1's payments
-      // while the caller is told the request failed. Hence two passes:
-      // pass 1 validates only, pass 2 writes.
-      const prepared: {
-        invoice: InvoiceRow;
-        amount: number;
-        tdsPctVal: number; tdsAmount: number;
-        gstTdsPctVal: number; gstTdsAmount: number;
-        gstAddedPctVal: number; gstAddedAmount: number;
-        newSplit: GstSplit | null;
-      }[] = [];
-
-      for (const alloc of data.allocations) {
-        const invoice = await tx.queryOne<InvoiceRow>(
-          `SELECT i.id, i.invoice_amount, i.base_amount, i.cgst_pct, i.sgst_pct, i.igst_pct,
-                  i.invoice_no, i.vendor_name, i.site, i.pushed, i.deleted_at,
-                  (SELECT v.gstin FROM vendors v WHERE v.id = i.vendor_id) AS vendor_gstin
-           FROM invoices i WHERE i.id = $1 FOR UPDATE OF i`,
-          [alloc.invoice_id]
-        );
-        if (!invoice) {
-          return { status: 404, body: { error: 'Not Found', message: `Invoice ${alloc.invoice_id} not found` } };
-        }
-        if (invoice.deleted_at) {
-          return { status: 404, body: { error: 'Not Found', message: `Invoice ${invoice.invoice_no} has been deleted` } };
-        }
-
-        const includedGstPct = alloc.included_gst_pct ?? 0;
-        if (includedGstPct > 0 && !lacksGstSplit(invoice)) {
-          return {
-            status: 409,
-            body: { error: 'Conflict', message: `Invoice ${invoice.invoice_no} already has a GST split. Refresh and try again.` },
-          };
-        }
-        if (includedGstPct > 0 && (alloc.gst_added_pct ?? 0) > 0) {
-          return {
-            status: 400,
-            body: { error: 'Bad Request', message: `Invoice ${invoice.invoice_no}: GST is already included in the total, so it can't also be added on top` },
-          };
-        }
-        const newSplit = includedGstPct > 0
-          ? splitInclusiveGst(Number(invoice.invoice_amount), includedGstPct, invoice.vendor_gstin)
-          : null;
-
-        const sumRow = await tx.query<{ total: string; allocated: string }>(
-          `SELECT
-             COALESCE((SELECT SUM(amount + tds_amount + gst_tds_amount) FROM payments WHERE invoice_id = $1), 0)::TEXT AS total,
-             COALESCE((SELECT SUM(allocated_amount) FROM credit_note_allocations WHERE invoice_id = $1), 0)::TEXT AS allocated`,
-          [alloc.invoice_id]
-        );
-        const alreadyPaid = Number(sumRow[0]?.total ?? 0);
-        const allocatedCredits = Number(sumRow[0]?.allocated ?? 0);
-        const balance = Number(invoice.invoice_amount) - alreadyPaid - allocatedCredits;
-
-        // TDS is withheld on top of the cash allocation and settles part of the
-        // invoice without cash changing hands — same rule as the single-payment
-        // path. Computed on the pre-GST base_amount (sec 194C), frozen here.
-        const tdsPctVal = Math.max(0, Math.min(10, alloc.tds_pct ?? 0));
-        const tdsBase = newSplit?.baseAmount ?? Number(invoice.base_amount ?? invoice.invoice_amount);
-        const tdsAmount = Math.round(tdsBase * tdsPctVal) / 100;
-        // GST-TDS withheld on the same pre-GST base as TDS; also settles the
-        // invoice without cash changing hands.
-        const gstTdsPctVal = Math.max(0, Math.min(10, alloc.gst_tds_pct ?? 0));
-        const gstTdsAmount = Math.round(tdsBase * gstTdsPctVal) / 100;
-        // GST added at payment — extra cash to the vendor, computed on the base
-        // the taxable base (identical rule to the single-payment path).
-        // Deliberately excluded from the balance check below: it settles
-        // nothing, it's simply more money leaving the bank.
-        const gstAddedPctVal = Math.max(0, Math.min(28, alloc.gst_added_pct ?? 0));
-        const gstAddedAmount = Math.round(tdsBase * gstAddedPctVal) / 100;
-
-        // Cash + TDS + GST-TDS together must fit inside the outstanding
-        // balance (added GST is excluded — it isn't settlement).
-        if (alloc.amount + tdsAmount + gstTdsAmount > balance + 0.009) {
-          const withheldParts = [
-            tdsAmount > 0 ? `TDS ₹${tdsAmount.toLocaleString('en-IN')}` : null,
-            gstTdsAmount > 0 ? `GST-TDS ₹${gstTdsAmount.toLocaleString('en-IN')}` : null,
-          ].filter(Boolean).join(' + ');
-          return {
-            status: 400,
-            body: {
-              error: 'Bad Request',
-              message: `Allocation of ₹${alloc.amount.toLocaleString('en-IN')}${withheldParts ? ` + ${withheldParts}` : ''} for invoice ${invoice.invoice_no} exceeds outstanding balance of ₹${balance.toLocaleString('en-IN')}`,
-            },
-          };
-        }
-
-        prepared.push({
-          invoice, amount: alloc.amount,
-          tdsPctVal, tdsAmount,
-          gstTdsPctVal, gstTdsAmount,
-          gstAddedPctVal, gstAddedAmount,
-          newSplit,
-        });
-      }
-
-      // Cheque total = cash legs + any GST added on top. Added GST is real
-      // money leaving the bank, so the instrument has to cover it (migration
-      // 052). With no added GST this reduces to the old cash-only tally, so
-      // existing callers are unaffected. ₹1 tolerance for paise rounding.
-      const chequeTotal = prepared.reduce((s, p) => s + p.amount + p.gstAddedAmount, 0);
-      if (Math.abs(chequeTotal - data.txn_amount) >= 1) {
-        const addedTotal = prepared.reduce((s, p) => s + p.gstAddedAmount, 0);
-        return {
-          status: 400,
-          body: {
-            error: 'Bad Request',
-            message: `Allocations total ₹${chequeTotal.toLocaleString('en-IN')}${addedTotal > 0 ? ` (cash + GST added ₹${addedTotal.toLocaleString('en-IN')})` : ''} does not match cheque / transaction amount ₹${data.txn_amount.toLocaleString('en-IN')}`,
-          },
-        };
-      }
-
-      // ── Pass 2: everything validated, now write ──────────────────────────
-      let txn: BankTxnRow | null = null;
-      if (!isCash) {
-        txn = await tx.queryOne<BankTxnRow>(
-          `INSERT INTO bank_transactions (txn_type, txn_ref, txn_amount, txn_date, bank, remarks, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           RETURNING *`,
-          [data.txn_type, data.txn_ref, data.txn_amount, data.txn_date, data.bank ?? null, data.remarks ?? null, userId]
-        );
-        if (!txn) {
-          return { status: 500, body: { error: 'Internal Server Error', message: 'Failed to create bank transaction' } };
-        }
-      }
-
-      const paymentsOut: { invoice_id: string; amount: number; invoice_no: string }[] = [];
-
-      for (const p of prepared) {
-        if (p.newSplit) {
-          await tx.query(
-            `UPDATE invoices SET base_amount = $2, cgst_pct = $3, sgst_pct = $4, igst_pct = $5, updated_at = NOW()
-             WHERE id = $1`,
-            [p.invoice.id, p.newSplit.baseAmount, p.newSplit.cgstPct, p.newSplit.sgstPct, p.newSplit.igstPct]
-          );
-          splitsSaved.push({ invoice: p.invoice, split: p.newSplit });
-        }
-
-        await tx.query(
-          `INSERT INTO payments (invoice_id, amount, payment_type, payment_ref, payment_date, bank, recorded_by, bank_txn_id, tds_pct, tds_amount, gst_tds_pct, gst_tds_amount, gst_added_pct, gst_added_amount)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-          [p.invoice.id, p.amount, data.txn_type,
-           isCash ? null : (data.txn_ref ?? null), data.txn_date,
-           isCash ? null : (data.bank ?? null), userId, txn?.id ?? null,
-           p.tdsPctVal, p.tdsAmount, p.gstTdsPctVal, p.gstTdsAmount,
-           p.gstAddedPctVal, p.gstAddedAmount]
-        );
-
-        await tx.query(
-          `UPDATE invoices
-           SET payment_status = ${paymentStatusCase('invoices')},
-               updated_at = NOW()
-           WHERE id = $1`,
-          [p.invoice.id]
-        );
-
-        paymentsOut.push({ invoice_id: p.invoice.id, amount: p.amount, invoice_no: p.invoice.invoice_no });
-      }
-
-      return { status: 201, body: { txn, allocations: paymentsOut } };
+      const check = await prepareBulkPayment(tx, data);
+      if (!check.ok) return check;
+      return { ok: true as const, ...(await writeBulkPayment(tx, data, check.prepared, userId)) };
     });
 
-    if (result.status !== 201) {
+    if (!result.ok) {
       res.status(result.status).json(result.body);
       return;
     }
 
-    const body = result.body as { txn: BankTxnRow | null; allocations: { invoice_id: string; amount: number; invoice_no: string }[] };
+    const { splitsSaved } = result;
+    const body = { txn: result.txn, allocations: result.allocations };
     try {
       await logAudit({
         userId,
@@ -277,26 +349,7 @@ export async function bulkPay(req: Request, res: Response, next: NextFunction): 
     } catch (err) {
       console.error('[audit] bulkPay audit log failed:', err);
     }
-    for (const { invoice, split } of splitsSaved) {
-      await logAudit({
-        userId,
-        // "Edited invoice" prefix marks this as a human edit, which repair
-        // migrations must not overwrite.
-        action: `Edited invoice ${invoice.invoice_no}: GST split entered in Bulk Pay`,
-        invoiceId: invoice.id,
-        metadata: {
-          invoiceId: invoice.id,
-          before: {
-            base_amount: invoice.base_amount, cgst_pct: invoice.cgst_pct,
-            sgst_pct: invoice.sgst_pct, igst_pct: invoice.igst_pct,
-          },
-          after: {
-            base_amount: split.baseAmount, cgst_pct: split.cgstPct,
-            sgst_pct: split.sgstPct, igst_pct: split.igstPct,
-          },
-        },
-      });
-    }
+    await auditGstSplits(splitsSaved, userId);
 
     res.status(201).json(body);
   } catch (err) {

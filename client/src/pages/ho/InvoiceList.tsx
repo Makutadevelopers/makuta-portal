@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect, useRef, Fragment, FormEvent, ChangeEvent, DragEvent } from 'react';
 import { useSites } from '../../hooks/useSites';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { downloadAuthenticated } from '../../api/client';
 import { useInvoices } from '../../hooks/useInvoices';
 import { useAgingCalc } from '../../hooks/useAgingCalc';
@@ -10,6 +10,8 @@ import { pushInvoice, undoPushInvoice, bulkFinalizeInvoices, bulkDeleteInvoices,
 import { uploadAttachment, getAttachments, deleteAttachment, Attachment } from '../../api/attachments';
 import { getPayments, updatePayment } from '../../api/payments';
 import { bulkPayInvoices } from '../../api/reconciliation';
+import { savePaymentDraft } from '../../api/paymentDrafts';
+import { refreshPaymentDrafts, usePaymentDrafts } from '../../hooks/usePaymentDrafts';
 import { createVendor } from '../../api/vendors';
 import { formatINR, formatINRPaisa, formatDate } from '../../utils/formatters';
 import { PAYMENT_TYPES } from '../../utils/constants';
@@ -50,6 +52,7 @@ export default function InvoiceList() {
   const { names: SITES } = useSites();
   const { invoices, loading, refresh, patchInvoice, removeInvoice } = useInvoices();
   const { withinTerms, overdue } = useAgingCalc();
+  const { draftedByInvoice } = usePaymentDrafts();
   const { vendors } = useVendors();
   const [searchParams, setSearchParams] = useSearchParams();
   // ?view=<id> shows just that invoice — used by the payment links on Cashflow
@@ -217,6 +220,13 @@ export default function InvoiceList() {
         <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
           inv.pushed ? 'bg-green-50 text-green-600' : 'bg-orange-50 text-orange-600'
         }`}>{inv.pushed ? 'Master' : 'Draft'}</span>
+        {draftedByInvoice.has(inv.id) && (
+          <Link to="/bank-reconciliation"
+            className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-50 text-blue-700 hover:underline"
+            title={`${formatINR(draftedByInvoice.get(inv.id) ?? 0)} is in a draft payment waiting for bank confirmation. Click to open it.`}>
+            Payment draft
+          </Link>
+        )}
         {inv.minor_payment && (
           <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-orange-50 text-orange-600">site</span>
         )}
@@ -740,7 +750,13 @@ export default function InvoiceList() {
         <BulkPayModal
           invoices={invoices.filter(i => selected.has(i.id))}
           agingMap={agingMap}
+          draftedByInvoice={draftedByInvoice}
           onClose={() => setShowBulkPay(false)}
+          onDraftSaved={() => {
+            setShowBulkPay(false);
+            setSelected(new Set());
+            notify('Draft payment saved');
+          }}
           onSaved={() => {
             setShowBulkPay(false);
             setSelected(new Set());
@@ -803,6 +819,7 @@ export default function InvoiceList() {
           balance={agingMap.get(payInvoice.id)?.balance ?? Number(payInvoice.invoice_amount)}
           onClose={() => setPayInvoice(null)}
           onSaved={() => { const id = payInvoice.id; setPayInvoice(null); notify('Payment recorded'); patchInvoice(id); }}
+          onDraftSaved={() => { setPayInvoice(null); notify('Draft payment saved'); }}
         />
       )}
 
@@ -2906,25 +2923,37 @@ function ExportMenu({ buildPath, filterCount, selectedCount }: ExportMenuProps) 
 // ---------------------------------------------------------------------------
 // BulkPayModal — single cheque / transaction spanning multiple invoices
 // ---------------------------------------------------------------------------
+// Outstanding balance less anything already waiting in a draft payment.
+function payableBalance(
+  inv: Invoice,
+  agingMap: Map<string, { balance: number }>,
+  draftedByInvoice: Map<string, number>,
+): number {
+  const outstanding = Number(inv.balance ?? agingMap.get(inv.id)?.balance ?? inv.invoice_amount);
+  return Math.max(0, Math.round((outstanding - (draftedByInvoice.get(inv.id) ?? 0)) * 100) / 100);
+}
+
 interface BulkPayModalProps {
   invoices: Invoice[];
   agingMap: Map<string, { balance: number; daysLabel: string; daysNum: number }>;
+  // Amount per invoice already held by draft payments; it can't be paid again.
+  draftedByInvoice: Map<string, number>;
   onClose: () => void;
   onSaved: () => void;
+  onDraftSaved: () => void;
 }
 
-function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProps) {
+function BulkPayModal({ invoices, agingMap, draftedByInvoice, onClose, onSaved, onDraftSaved }: BulkPayModalProps) {
   const { notify } = useToast();
   const today = new Date().toISOString().slice(0, 10);
 
   const initialAllocs = useMemo(() => {
     const m: Record<string, string> = {};
     for (const inv of invoices) {
-      const bal = Number(inv.balance ?? agingMap.get(inv.id)?.balance ?? inv.invoice_amount);
-      m[inv.id] = bal > 0 ? String(bal) : '0';
+      m[inv.id] = String(payableBalance(inv, agingMap, draftedByInvoice));
     }
     return m;
-  }, [invoices, agingMap]);
+  }, [invoices, agingMap, draftedByInvoice]);
 
   const [allocs, setAllocs] = useState<Record<string, string>>(initialAllocs);
   // Per-invoice TDS % withheld (sec 194C/194J). Computed on the invoice's
@@ -2950,7 +2979,7 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
   const txnAmtNum = Number(txnAmount) || 0;
 
   function balanceFor(inv: Invoice): number {
-    return Number(inv.balance ?? agingMap.get(inv.id)?.balance ?? inv.invoice_amount);
+    return payableBalance(inv, agingMap, draftedByInvoice);
   }
 
   // True when the invoice carries no GST breakup, so its "basic value" is just
@@ -3055,8 +3084,9 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
     setAllocs(next);
   }
 
-  async function handleSubmit() {
-    if (txnType !== 'Cash' && !txnRef.trim()) { notify('Enter cheque / transaction reference', 'error'); return; }
+  // A draft may be saved before the reference is known; it is required on submit.
+  async function handleSubmit(asDraft: boolean) {
+    if (!asDraft && txnType !== 'Cash' && !txnRef.trim()) { notify('Enter cheque / transaction reference', 'error'); return; }
     if (txnAmtNum <= 0) { notify('Enter cheque / transaction amount', 'error'); return; }
     if (!tallied) {
       notify(
@@ -3080,7 +3110,7 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
 
     setSaving(true);
     try {
-      await bulkPayInvoices({
+      const payload = {
         txn_type: txnType,
         txn_ref: txnRef.trim(),
         txn_amount: txnAmtNum,
@@ -3088,8 +3118,15 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
         bank,
         remarks: remarks.trim() || null,
         allocations,
-      });
-      onSaved();
+      };
+      if (asDraft) {
+        await savePaymentDraft(payload);
+        refreshPaymentDrafts();
+        onDraftSaved();
+      } else {
+        await bulkPayInvoices(payload);
+        onSaved();
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Bulk payment failed', 'error');
     } finally {
@@ -3197,7 +3234,11 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
                           </label>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-right text-gray-700">{formatINR(bal)}</td>
+                      <td className="px-3 py-2 text-right text-gray-700">{formatINR(bal)}
+                        {draftedByInvoice.has(inv.id) && (
+                          <div className="text-[11px] text-blue-700 whitespace-nowrap">{formatINR(draftedByInvoice.get(inv.id) ?? 0)} in draft</div>
+                        )}
+                      </td>
                       <td className="px-3 py-2 text-right">
                         <input type="number" min="0" max="10" step="0.01" value={tdsPcts[inv.id] ?? ''}
                           onChange={e => setTdsPct(inv, e.target.value)}
@@ -3278,7 +3319,14 @@ function BulkPayModal({ invoices, agingMap, onClose, onSaved }: BulkPayModalProp
 
         <div className="px-6 py-3 border-t border-gray-100 flex items-center justify-end gap-2 bg-gray-50/50">
           <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900">Cancel</button>
-          <button onClick={handleSubmit} disabled={saving || !tallied}
+          {txnType !== 'Cash' && (
+            <button onClick={() => handleSubmit(true)} disabled={saving || !tallied}
+              title="Not counted as paid. Submit it from Bank Reconciliation once it is on the bank statement."
+              className="px-4 py-2 border border-[#1a3c5e] text-[#1a3c5e] bg-white text-sm font-medium rounded-lg hover:bg-blue-50 disabled:opacity-50">
+              Save as draft
+            </button>
+          )}
+          <button onClick={() => handleSubmit(false)} disabled={saving || !tallied}
             className="px-4 py-2 bg-green-600 text-white text-sm font-medium rounded-lg hover:bg-green-700 disabled:opacity-50">
             {saving ? 'Processing...' : tallied ? 'Record Bulk Payment' : 'Amounts must tally'}
           </button>

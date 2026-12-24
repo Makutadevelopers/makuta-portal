@@ -13,6 +13,7 @@ import { query, withTransaction } from '../db/query';
 import { logAudit } from '../services/audit.service';
 import { notifyPaymentEdited } from '../services/email.service';
 import { userHasSite, isSiteScoped } from '../middleware/auth';
+import { draftedAmount, draftNote } from '../db/paymentDraft.queries';
 import { paymentStatusCase, syncBankTxnForPayment, revertPaymentsForInvoices, previewRevertPayments } from '../services/payment.service';
 
 const MINOR_LIMIT = 50000;
@@ -139,7 +140,9 @@ export async function createPayment(req: Request, res: Response, next: NextFunct
       );
       const alreadyPaid = Number(sumRows[0]?.total ?? 0);
       const allocated = Number(sumRows[0]?.allocated ?? 0);
-      const balance = Number(invoice.invoice_amount) - alreadyPaid - allocated;
+      // Money already in a draft payment is spoken for, so it can't be paid twice.
+      const drafted = await draftedAmount(tx, invoiceId);
+      const balance = Number(invoice.invoice_amount) - alreadyPaid - allocated - drafted;
 
       // TDS is charged on the taxable BASE amount (pre-GST), per Sec. 194C —
       // CBDT clarification that TDS is deducted on the value of the supply
@@ -173,7 +176,7 @@ export async function createPayment(req: Request, res: Response, next: NextFunct
           status: 400,
           body: {
             error: 'Bad Request',
-            message: `Payment (₹${data.amount.toLocaleString('en-IN')} cash${withheldParts ? ` + ${withheldParts}` : ''}) exceeds outstanding balance of ₹${balance.toLocaleString('en-IN')}`,
+            message: `Payment (₹${data.amount.toLocaleString('en-IN')} cash${withheldParts ? ` + ${withheldParts}` : ''}) exceeds outstanding balance of ₹${balance.toLocaleString('en-IN')}${draftNote(drafted)}`,
           },
         };
       }
@@ -217,7 +220,7 @@ export async function createPayment(req: Request, res: Response, next: NextFunct
       );
 
       const newStatus = statusRow?.payment_status ?? 'Not Paid';
-      const newBalance = balance - settlement;
+      const newBalance = balance + drafted - settlement;
       return {
         status: 201,
         body: {

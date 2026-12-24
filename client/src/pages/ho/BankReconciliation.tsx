@@ -4,6 +4,7 @@ import AppShell from '../../components/layout/AppShell';
 import ExportButton from '../../components/shared/ExportButton';
 import BankSelect from '../../components/shared/BankSelect';
 import { getBankReconciliation, verifyBankTxn, updateBankTxnDate, updateBankTxnRef, updateBankTxnBank, revertBankTxn, BankReconciliationRow, BankTxnAllocation } from '../../api/reconciliation';
+import PaymentDraftsPanel from '../../components/shared/PaymentDraftsPanel';
 import { formatINR, formatDate } from '../../utils/formatters';
 import { scopeToSite, ReconciliationScope } from '../../utils/reconciliationScope';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
@@ -520,6 +521,8 @@ export default function BankReconciliation() {
         <Kpi label="Un-tallied" value={String(untally)} tone={untally > 0 ? 'warn' : 'ok'} />
         <Kpi label="Verified vs statement" value={`${verifiedCount} / ${filtered.length}`} tone={filtered.length > 0 && verifiedCount === filtered.length ? 'ok' : 'neutral'} />
       </div>
+
+      <PaymentDraftsPanel site={fSite} canEdit={canEditDate} onSubmitted={() => load({ silent: true })} />
 
       {/* Mobile: card list. Desktop: the wide table below. */}
       {isMobile ? (

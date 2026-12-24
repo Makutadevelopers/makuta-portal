@@ -34,6 +34,16 @@ invoices. Head Office processes payments. MD views executive dashboards.
 - Overdue = today > due_date AND balance > 0
 - All server responses must filter data by role — never trust client role claims
 
+## Draft payments (migration 058)
+- HO can save a cheque / transfer as a draft (single payment or Bulk Pay) and
+  submit it from Bank Reconciliation once it is on the bank statement.
+- Drafts live in `payment_drafts` / `payment_draft_lines`, never in `payments`,
+  so status, balance, aging, cashflow and exports ignore them.
+- A draft holds its amount back: every path that records a payment must subtract
+  `draftedAmount()` from the balance, so an invoice can't be paid twice.
+- Submitting writes real payments through the Bulk Pay code and marks the bank
+  transaction verified. No Cash drafts (cash never reaches the statement).
+
 ## Petty cash
 - HO hands a per-site cash float to site accountants; site logs expenses
   against it. Balance per site = Σ(disbursements) − Σ(expenses).

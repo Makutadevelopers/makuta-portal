@@ -5,6 +5,9 @@ import { InvoiceCreditSuggestions } from '../../types/creditNote';
 import { Payment } from '../../types/payment';
 import { formatINR, formatINRPaisa, formatDate } from '../../utils/formatters';
 import { PAYMENT_TYPES } from '../../utils/constants';
+import { savePaymentDraft } from '../../api/paymentDrafts';
+import { useAuth } from '../../hooks/useAuth';
+import { refreshPaymentDrafts, usePaymentDrafts } from '../../hooks/usePaymentDrafts';
 import BankSelect from './BankSelect';
 
 export interface PaymentModalInvoice {
@@ -22,9 +25,16 @@ interface Props {
   balance: number;
   onClose: () => void;
   onSaved: () => void;
+  onDraftSaved: () => void;
 }
 
-export default function PaymentModal({ invoice, balance, onClose, onSaved }: Props) {
+export default function PaymentModal({ invoice, balance: outstanding, onClose, onSaved, onDraftSaved }: Props) {
+  const { user } = useAuth();
+  // Money already in a draft payment can't be paid again, so it comes off the
+  // amount this payment may cover (the server enforces the same).
+  const { draftedByInvoice } = usePaymentDrafts();
+  const drafted = draftedByInvoice.get(invoice.id) ?? 0;
+  const balance = Math.max(0, Math.round((outstanding - drafted) * 100) / 100);
   const invoiceAmount = Number(invoice.invoice_amount);
   const tdsBase = Number(invoice.base_amount ?? invoice.invoice_amount);
   const [mode, setMode] = useState<'full' | 'part'>('full');
@@ -113,6 +123,37 @@ export default function PaymentModal({ invoice, balance, onClose, onSaved }: Pro
     }
   }
 
+  async function handleSaveDraft() {
+    if (numAmount <= 0) { setError('Enter a valid amount'); return; }
+    if (isOverpay) { setError('Cash + TDS exceeds outstanding balance'); return; }
+
+    setSaving(true);
+    setError('');
+    try {
+      await savePaymentDraft({
+        txn_type: paymentType,
+        txn_ref: paymentRef.trim(),
+        txn_amount: Math.round(chequeTotal * 100) / 100,
+        txn_date: paymentDate,
+        bank: bank.trim() || null,
+        allocations: [{
+          invoice_id: invoice.id,
+          amount: numAmount,
+          tds_pct: numTdsPct,
+          gst_added_pct: numGstAddedPct,
+        }],
+      });
+      refreshPaymentDrafts();
+      onDraftSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save the draft');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const canSaveDraft = user?.role === 'ho' && paymentType !== 'Cash';
+
   return (
     <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50" onClick={onClose}>
       <div className="bg-white rounded-xl shadow-lg w-full max-w-lg mx-4 p-4 sm:p-6" onClick={e => e.stopPropagation()}>
@@ -120,13 +161,19 @@ export default function PaymentModal({ invoice, balance, onClose, onSaved }: Pro
           <div>
             <div className="text-base font-medium text-gray-900">Record Payment</div>
             <div className="text-xs text-gray-500 mt-0.5">
-              {invoice.vendor_name} · #{invoice.invoice_no} · Balance {formatINRPaisa(balance)}
+              {invoice.vendor_name} · #{invoice.invoice_no} · Balance {formatINRPaisa(outstanding)}
             </div>
           </div>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-lg">&#10005;</button>
         </div>
 
         {error && <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm">{error}</div>}
+
+        {drafted > 0 && (
+          <div className="mb-4 p-3 bg-blue-50 text-blue-800 rounded-lg text-sm">
+            {formatINRPaisa(drafted)} is already in a draft payment waiting for bank confirmation. You can pay up to {formatINRPaisa(balance)} more.
+          </div>
+        )}
 
         {creditSuggestions && creditSuggestions.unallocated_balance > 0 && (
           <div className="mb-4 p-3 bg-purple-50 border border-purple-100 rounded-lg">
@@ -170,7 +217,7 @@ export default function PaymentModal({ invoice, balance, onClose, onSaved }: Pro
             ))}
             <div className="border-t border-gray-200 mt-2 pt-2 flex justify-between text-xs font-medium">
               <span>Total paid so far</span>
-              <span>{formatINR(invoiceAmount - balance)}</span>
+              <span>{formatINR(invoiceAmount - outstanding)}</span>
             </div>
           </div>
         )}
@@ -294,8 +341,17 @@ export default function PaymentModal({ invoice, balance, onClose, onSaved }: Pro
             className="px-5 py-2.5 bg-green-600 text-white text-sm font-medium rounded-lg hover:bg-green-700 disabled:opacity-50">
             {saving ? 'Recording...' : `Record ${mode === 'full' ? 'Full' : 'Part'} Payment`}
           </button>
+          {canSaveDraft && (
+            <button onClick={handleSaveDraft} disabled={saving || isOverpay || numAmount <= 0}
+              className="px-5 py-2.5 border border-[#1a3c5e] text-[#1a3c5e] text-sm font-medium rounded-lg hover:bg-blue-50 disabled:opacity-50">
+              Save as draft
+            </button>
+          )}
           <button onClick={onClose} className="px-5 py-2.5 text-sm text-gray-600 hover:text-gray-800">Cancel</button>
         </div>
+        {canSaveDraft && (
+          <div className="mt-2 text-xs text-gray-500">A draft is not counted as paid. Submit it from Bank Reconciliation once it is on the bank statement.</div>
+        )}
       </div>
     </div>
   );
