@@ -7,6 +7,11 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
+      // Not the default sw.js: Cloudflare still holds a stale copy of that URL
+      // (cached as immutable for 30 days), which kept putting browsers back on an
+      // old build. `npm run build` also copies this file to sw.js so browsers
+      // still registered on the old name can update once that copy is gone.
+      filename: 'app-sw.js',
       includeAssets: ['favicon.svg'],
       manifest: {
         name: 'Makuta Accounts Module',
