@@ -2,7 +2,7 @@
 // GET    /api/credit-notes                      — list (site-scoped for site)
 // GET    /api/credit-notes/:id                  — detail with allocations
 // POST   /api/credit-notes                      — create (ho + site), optionally with allocations[]
-// PATCH  /api/credit-notes/:id                  — update (ho + site, own site, unallocated only for site)
+// PATCH  /api/credit-notes/:id                  — update (Audit login only; vendor is fixed once allocated)
 // DELETE /api/credit-notes/:id                  — soft-delete (ho)
 // POST   /api/credit-notes/:id/allocations      — add an allocation to an invoice
 // DELETE /api/credit-notes/:id/allocations/:allocId — remove an allocation
@@ -16,6 +16,14 @@ import { query, queryOne, withTransaction } from '../db/query';
 import { logAudit } from '../services/audit.service';
 import { notifyCreditNoteAllocated } from '../services/email.service';
 import { recomputeInvoiceStatus } from '../services/payment.service';
+import {
+  CreditNoteChanges,
+  EDITABLE_CREDIT_NOTE_FIELDS,
+  allocatedAmount,
+  lockCreditNote,
+  saveCreditNoteChanges,
+  vendorNameById,
+} from '../db/creditNote.queries';
 
 const isoDate = z
   .string()
@@ -266,76 +274,68 @@ export async function createCreditNote(req: Request, res: Response, next: NextFu
   }
 }
 
+/** Rejects an edit from inside its transaction; the error handler answers with `status`. */
+function editError(status: number, name: string, message: string): Error {
+  return Object.assign(new Error(message), { status, name });
+}
+
 export async function updateCreditNote(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const id = req.params.id as string;
     const data = updateCreditNoteSchema.parse(req.body);
-    const { role, site, id: userId } = req.user!;
+    const { id: userId } = req.user!;
 
-    const existing = await queryOne<CreditNoteRow>(
-      'SELECT * FROM credit_notes WHERE id = $1 AND deleted_at IS NULL',
-      [id]
-    );
-    if (!existing) {
-      res.status(404).json({ error: 'Not Found', message: 'Credit note not found' });
-      return;
-    }
-    if (role === 'site' && !userHasSite(req.user, existing.site as string)) {
-      res.status(403).json({ error: 'Forbidden', message: 'Not your site' });
-      return;
-    }
-    // Site can move within their assigned sites, but not to a site outside.
-    if (role === 'site' && data.site !== undefined && data.site !== existing.site && !userHasSite(req.user, data.site)) {
-      res.status(403).json({ error: 'Forbidden', message: 'You cannot move a credit note to a site you are not assigned to' });
-      return;
-    }
-    // If the CN already has allocations, prevent changing total_amount below current allocated sum
-    if (data.total_amount !== undefined) {
-      const row = await queryOne<{ sum: string }>(
-        'SELECT COALESCE(SUM(allocated_amount), 0)::text AS sum FROM credit_note_allocations WHERE credit_note_id = $1',
-        [id]
-      );
-      const allocated = Number(row?.sum ?? 0);
-      if (data.total_amount < allocated - 0.01) {
-        res.status(400).json({
-          error: 'Bad Request',
-          message: `Cannot reduce total below allocated amount (₹${allocated})`,
-        });
-        return;
-      }
-    }
-
-    const ALLOWED = ['cn_no', 'cn_date', 'vendor_id', 'vendor_name', 'site', 'base_amount', 'cgst_pct', 'sgst_pct', 'igst_pct', 'total_amount', 'remarks'];
-    const fields: string[] = [];
-    const values: unknown[] = [];
-    let idx = 1;
-    for (const [k, v] of Object.entries(data)) {
-      if (v !== undefined && ALLOWED.includes(k)) {
-        fields.push(`${k} = $${idx++}`);
-        values.push(v);
-      }
-    }
-    if (fields.length === 0) {
+    if (Object.values(data).every((v) => v === undefined)) {
       res.status(400).json({ error: 'Bad Request', message: 'No fields to update' });
       return;
     }
-    fields.push('updated_at = NOW()');
-    values.push(id);
 
-    const updated = await queryOne<CreditNoteRow>(
-      `UPDATE credit_notes SET ${fields.join(', ')} WHERE id = $${idx} RETURNING *`,
-      values
-    );
+    const { before, after } = await withTransaction(async (tx) => {
+      const existing = await lockCreditNote(tx, id);
+      if (!existing) throw editError(404, 'Not Found', 'Credit note not found');
 
-    await logAudit({
-      userId,
-      action: `Updated credit note #${updated?.cn_no ?? id}`,
-      creditNoteId: id,
-      metadata: { fields_changed: Object.keys(data) },
+      const changes: CreditNoteChanges = { ...data };
+      delete changes.vendor_name;
+      const allocated = await allocatedAmount(tx, id);
+
+      if (data.vendor_id !== undefined && data.vendor_id !== existing.vendor_id) {
+        // Allocations sit on the old vendor's invoices.
+        if (allocated > 0) {
+          throw editError(400, 'Bad Request', 'This credit note is already applied to invoices. Remove those allocations before changing the vendor.');
+        }
+        const vendorName = await vendorNameById(tx, data.vendor_id);
+        if (!vendorName) throw editError(400, 'Bad Request', 'Vendor not found');
+        changes.vendor_name = vendorName;
+      }
+      if (data.total_amount !== undefined && data.total_amount < allocated - 0.001) {
+        throw editError(400, 'Bad Request', `Cannot reduce the total below the ₹${allocated.toLocaleString('en-IN')} already applied to invoices`);
+      }
+
+      const saved = await saveCreditNoteChanges(tx, id, changes);
+      if (!saved) throw editError(404, 'Not Found', 'Credit note not found');
+      return { before: existing, after: saved };
     });
 
-    res.json(updated);
+    const changed = EDITABLE_CREDIT_NOTE_FIELDS.filter((f) => before[f] !== after[f]);
+    if (changed.length > 0) {
+      await logAudit({
+        userId,
+        action: `Edited credit note #${after.cn_no} — ${after.vendor_name}`,
+        creditNoteId: id,
+        metadata: {
+          creditNoteId: id,
+          before: Object.fromEntries(changed.map((f) => [f, before[f]])),
+          after: Object.fromEntries(changed.map((f) => [f, after[f]])),
+        },
+      });
+    }
+
+    res.json({ id, ...after });
   } catch (err) {
+    if ((err as { code?: string }).code === '23505') {
+      res.status(409).json({ error: 'Conflict', message: 'This vendor already has a credit note with that number' });
+      return;
+    }
     next(err);
   }
 }

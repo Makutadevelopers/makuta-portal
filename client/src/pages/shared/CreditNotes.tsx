@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, FormEvent, useRef, Fragment } from 'react';
+import { useState, useEffect, useCallback, useMemo, FormEvent, useRef, Fragment } from 'react';
 import { useSites } from '../../hooks/useSites';
 import AppShell from '../../components/layout/AppShell';
 import { useToast } from '../../context/ToastContext';
@@ -8,6 +8,7 @@ import { getInvoices } from '../../api/invoices';
 import {
   getCreditNotes,
   createCreditNote,
+  updateCreditNote,
   deleteCreditNote,
   addAllocation,
   removeAllocation,
@@ -18,13 +19,16 @@ import {
 } from '../../api/creditNotes';
 import { Vendor } from '../../types/vendor';
 import { Invoice } from '../../types/invoice';
-import { CreditNote } from '../../types/creditNote';
+import { CreateCreditNoteData, CreditNote } from '../../types/creditNote';
 import { formatINR, formatDate } from '../../utils/formatters';
 import { useStickyHeaderHeight } from '../../hooks/useStickyHeaderHeight';
 import { useReloadOnFocus } from '../../hooks/useReloadOnFocus';
 import { useTypeaheadKeyboard } from '../../hooks/useTypeaheadKeyboard';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import ExportButton from '../../components/shared/ExportButton';
+import CreditNoteFilters from '../../components/shared/CreditNoteFilters';
+import { NO_CREDIT_NOTE_FILTERS, creditNoteFilterParams, filterCreditNotes } from '../../utils/creditNoteFilters';
+import { hasAuditTools } from '../../utils/auditTools';
 
 export default function CreditNotes() {
   // Projects come from the DB-backed Project Master (HO manages them at
@@ -36,12 +40,16 @@ export default function CreditNotes() {
   const { confirm, dialog: confirmDialog } = useConfirm();
   const role = user?.role;
   const isSite = role === 'site';
+  // Filters and Edit are for the Audit login only.
+  const auditTools = hasAuditTools(user);
 
   const [creditNotes, setCreditNotes] = useState<CreditNote[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
+  const [editing, setEditing] = useState<CreditNote | null>(null);
+  const [filters, setFilters] = useState(NO_CREDIT_NOTE_FILTERS);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const { ref: stickyHeaderRef, height: stickyHeaderHeight } = useStickyHeaderHeight();
 
@@ -70,6 +78,18 @@ export default function CreditNotes() {
   // Refresh on focus so allocations/balances reflect edits made elsewhere.
   useReloadOnFocus(useCallback(() => load({ background: true }), [load]));
 
+  const visible = useMemo(() => filterCreditNotes(creditNotes, filters), [creditNotes, filters]);
+  const filterParams = creditNoteFilterParams(filters);
+  // A date range is two parameters but one filter.
+  const filterCount = [...filterParams.keys()].filter((k) => !(k === 'to' && filterParams.has('from'))).length;
+  const visibleTotal = visible.reduce((sum, cn) => sum + Number(cn.total_amount), 0);
+  const visibleUnallocated = visible.reduce((sum, cn) => sum + Number(cn.unallocated_balance), 0);
+
+  function closeForm() {
+    setShowForm(false);
+    setEditing(null);
+  }
+
   async function handleDelete(cn: CreditNote) {
     const ok = await confirm({
       title: `Delete credit note #${cn.cn_no}?`,
@@ -81,6 +101,7 @@ export default function CreditNotes() {
     try {
       await deleteCreditNote(cn.id);
       notify('Credit note deleted');
+      if (editing?.id === cn.id) closeForm();
       load();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Delete failed');
@@ -104,33 +125,51 @@ export default function CreditNotes() {
           <div className="flex items-center gap-2">
             {!isSite && (
               <ExportButton
-                buildPath={(format) => `/export/credit-notes?format=${format}`}
+                buildPath={(format) => {
+                  const params = creditNoteFilterParams(filters);
+                  params.set('format', format);
+                  return `/export/credit-notes?${params.toString()}`;
+                }}
+                filterCount={filterCount}
                 filenameBase="credit-notes"
                 noun="credit note"
               />
             )}
             <button
-              onClick={() => setShowForm((s) => !s)}
+              onClick={() => (showForm || editing ? closeForm() : setShowForm(true))}
               className="px-3 py-2 bg-blue-600 text-white rounded-lg text-sm hover:bg-blue-700"
             >
-              {showForm ? 'Cancel' : '+ New Credit Note'}
+              {showForm || editing ? 'Cancel' : '+ New Credit Note'}
             </button>
           </div>
         </div>
       </div>
 
-      {showForm && (
+      {(showForm || editing) && (
         <CreditNoteForm
+          key={editing?.id ?? 'new'}
+          editing={editing}
           vendors={vendors}
           invoices={invoices}
           defaultSite={user?.site ?? SITES[0]}
           isSite={isSite}
-          onCancel={() => setShowForm(false)}
+          onCancel={closeForm}
           onSaved={() => {
-            setShowForm(false);
+            closeForm();
             load();
           }}
         />
+      )}
+
+      {auditTools && !loading && creditNotes.length > 0 && (
+        <div className="mb-4">
+          <CreditNoteFilters creditNotes={creditNotes} filters={filters} onChange={setFilters} />
+          <div className="mt-3 text-xs text-gray-500">
+            {filterCount > 0 ? `${visible.length} of ${creditNotes.length}` : creditNotes.length} credit notes
+            {' · '}Total <span className="font-medium text-gray-700">{formatINR(visibleTotal)}</span>
+            {' · '}Unallocated <span className="font-medium text-amber-600">{formatINR(visibleUnallocated)}</span>
+          </div>
+        </div>
       )}
 
       {loading ? (
@@ -140,22 +179,26 @@ export default function CreditNotes() {
           <div className="text-gray-300 text-4xl mb-3">&#128221;</div>
           <div className="text-gray-500 text-sm">No credit notes yet</div>
         </div>
+      ) : visible.length === 0 ? (
+        <div className="bg-white rounded-xl border border-gray-100 py-10 text-center text-gray-400 text-sm">
+          No credit notes match your filters.
+        </div>
       ) : (
         <div
           className="bg-white rounded-xl border border-gray-100 overflow-y-auto overflow-x-hidden"
-          style={{ maxHeight: `calc(100vh - ${stickyHeaderHeight + 120}px)` }}
+          style={{ maxHeight: `calc(100vh - ${stickyHeaderHeight + (auditTools ? 200 : 120)}px)` }}
         >
           <table className="w-full table-fixed text-[13px]">
             <colgroup>
               <col style={{ width: '9%' }} />{/* CN Date */}
               <col style={{ width: '11%' }} />{/* CN No */}
-              <col style={{ width: '18%' }} />{/* Vendor */}
+              <col style={{ width: auditTools ? '16%' : '18%' }} />{/* Vendor */}
               <col style={{ width: '10%' }} />{/* Site */}
               <col style={{ width: '11%' }} />{/* Total */}
               <col style={{ width: '11%' }} />{/* Allocated */}
               <col style={{ width: '11%' }} />{/* Unallocated */}
-              <col style={{ width: '11%' }} />{/* Remarks */}
-              <col style={{ width: '8%' }} />{/* Actions */}
+              <col style={{ width: auditTools ? '9%' : '11%' }} />{/* Remarks */}
+              <col style={{ width: auditTools ? '12%' : '8%' }} />{/* Actions */}
             </colgroup>
             <thead className="bg-gray-50">
               <tr>
@@ -172,7 +215,7 @@ export default function CreditNotes() {
               </tr>
             </thead>
             <tbody>
-              {creditNotes.map((cn) => {
+              {visible.map((cn) => {
                 const allocated = Number(cn.total_amount) - Number(cn.unallocated_balance);
                 const isExpanded = expandedId === cn.id;
                 return (
@@ -200,6 +243,14 @@ export default function CreditNotes() {
                           >
                             {isExpanded ? 'Hide' : 'Details'}
                           </button>
+                          {auditTools && (
+                            <button
+                              onClick={() => { setShowForm(false); setEditing(cn); }}
+                              className="text-xs text-blue-600 hover:underline"
+                            >
+                              Edit
+                            </button>
+                          )}
                           {role === 'ho' && (
                             <button
                               onClick={() => handleDelete(cn)}
@@ -237,6 +288,7 @@ export default function CreditNotes() {
 
 // ── Form ────────────────────────────────────────────────────
 function CreditNoteForm({
+  editing,
   vendors,
   invoices,
   defaultSite,
@@ -244,6 +296,8 @@ function CreditNoteForm({
   onCancel,
   onSaved,
 }: {
+  /** The credit note being edited; null for a new one. */
+  editing: CreditNote | null;
   vendors: Vendor[];
   invoices: Invoice[];
   defaultSite: string;
@@ -258,21 +312,27 @@ function CreditNoteForm({
   const { notify } = useToast();
   const today = new Date().toISOString().split('T')[0];
 
-  const [vendorId, setVendorId] = useState('');
-  const [vendorName, setVendorName] = useState('');
+  const [vendorId, setVendorId] = useState(editing?.vendor_id ?? '');
+  const [vendorName, setVendorName] = useState(editing?.vendor_name ?? '');
   const [vendorSearch, setVendorSearch] = useState('');
-  const [cnNo, setCnNo] = useState('');
-  const [cnDate, setCnDate] = useState(today);
-  const [site, setSite] = useState(defaultSite);
-  const [baseAmount, setBaseAmount] = useState('');
-  const [cgstPct, setCgstPct] = useState('');
-  const [sgstPct, setSgstPct] = useState('');
-  const [igstPct, setIgstPct] = useState('');
-  const [remarks, setRemarks] = useState('');
+  const [cnNo, setCnNo] = useState(editing?.cn_no ?? '');
+  const [cnDate, setCnDate] = useState(editing?.cn_date.slice(0, 10) ?? today);
+  const [site, setSite] = useState(editing?.site ?? defaultSite);
+  const [baseAmount, setBaseAmount] = useState(editing ? String(Number(editing.base_amount)) : '');
+  const [cgstPct, setCgstPct] = useState(editing ? String(Number(editing.cgst_pct)) : '');
+  const [sgstPct, setSgstPct] = useState(editing ? String(Number(editing.sgst_pct)) : '');
+  const [igstPct, setIgstPct] = useState(editing ? String(Number(editing.igst_pct)) : '');
+  const [remarks, setRemarks] = useState(editing?.remarks ?? '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLDivElement>(null);
+
+  // Edit is clicked down in the table, so bring the form into view.
+  useEffect(() => {
+    if (editing) formRef.current?.scrollIntoView({ block: 'center' });
+  }, [editing]);
 
   const [allocMode, setAllocMode] = useState<'hold' | 'apply'>('hold');
   const [allocations, setAllocations] = useState<{ invoice_id: string; allocated_amount: string }[]>([]);
@@ -284,7 +344,20 @@ function CreditNoteForm({
   const cgstAmt = +((baseNum * cgstNum) / 100).toFixed(2);
   const sgstAmt = +((baseNum * sgstNum) / 100).toFixed(2);
   const igstAmt = +((baseNum * igstNum) / 100).toFixed(2);
-  const totalAmount = +(baseNum + cgstAmt + sgstAmt + igstAmt).toFixed(2);
+  const amountsChanged = !editing
+    || baseNum !== Number(editing.base_amount)
+    || cgstNum !== Number(editing.cgst_pct)
+    || sgstNum !== Number(editing.sgst_pct)
+    || igstNum !== Number(editing.igst_pct);
+  // An edit that leaves the amounts alone keeps the saved total exactly.
+  const totalAmount = amountsChanged
+    ? +(baseNum + cgstAmt + sgstAmt + igstAmt).toFixed(2)
+    : Number(editing.total_amount);
+
+  const alreadyAllocated = editing ? +(Number(editing.total_amount) - Number(editing.unallocated_balance)).toFixed(2) : 0;
+  const vendorLocked = alreadyAllocated > 0;
+  // Keep an archived project selectable on the credit note that already has it.
+  const siteOptions = editing && !SITES.includes(editing.site) ? [editing.site, ...SITES] : SITES;
 
   const vendorInvoices = invoices.filter(
     (i) => i.vendor_id === vendorId && (!isSite || i.site === site) && (i.effective_payable ?? i.invoice_amount) > 0
@@ -316,6 +389,37 @@ function CreditNoteForm({
 
   const allocSum = allocations.reduce((s, a) => s + (Number(a.allocated_amount) || 0), 0);
 
+  // Sends only what changed, so saving can't undo someone else's edit to another field.
+  async function saveEdit(cn: CreditNote) {
+    const changes: Partial<CreateCreditNoteData> = {};
+    if (cnNo.trim() !== cn.cn_no) changes.cn_no = cnNo.trim();
+    if (cnDate !== cn.cn_date.slice(0, 10)) changes.cn_date = cnDate;
+    if (vendorId !== cn.vendor_id) changes.vendor_id = vendorId;
+    if (site !== cn.site) changes.site = site;
+    if ((remarks.trim() || null) !== (cn.remarks || null)) changes.remarks = remarks.trim() || null;
+    if (amountsChanged) {
+      changes.base_amount = baseNum;
+      changes.cgst_pct = cgstNum;
+      changes.sgst_pct = sgstNum;
+      changes.igst_pct = igstNum;
+      changes.total_amount = totalAmount;
+    }
+    if (Object.keys(changes).length === 0) return onCancel();
+
+    setSaving(true);
+    try {
+      await updateCreditNote(cn.id, changes);
+      notify(`Credit note #${cnNo.trim()} updated`);
+      onSaved();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save';
+      setError(msg);
+      notify(msg);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
@@ -323,6 +427,14 @@ function CreditNoteForm({
     if (!cnNo.trim()) return setError('Credit note number is required');
     if (baseNum <= 0) return setError('Base amount must be > 0');
     if (totalAmount <= 0) return setError('Total must be > 0');
+    if (!cnDate) return setError('Please enter the credit note date');
+
+    if (editing) {
+      if (totalAmount < alreadyAllocated) {
+        return setError(`Total cannot be less than the ${formatINR(alreadyAllocated)} already applied to invoices`);
+      }
+      return saveEdit(editing);
+    }
 
     let finalAllocations: { invoice_id: string; allocated_amount: number }[] = [];
     if (allocMode === 'apply') {
@@ -366,8 +478,10 @@ function CreditNoteForm({
   }
 
   return (
-    <div className="bg-white rounded-xl border border-gray-100 p-6 mb-6">
-      <div className="text-base font-medium text-gray-900 mb-5">New Credit Note</div>
+    <div ref={formRef} className="bg-white rounded-xl border border-gray-100 p-6 mb-6">
+      <div className="text-base font-medium text-gray-900 mb-5">
+        {editing ? `Edit Credit Note #${editing.cn_no}` : 'New Credit Note'}
+      </div>
       {error && <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm">{error}</div>}
 
       <form onSubmit={handleSubmit}>
@@ -389,7 +503,7 @@ function CreditNoteForm({
               disabled={isSite}
               className="w-full px-3 py-2.5 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 disabled:bg-gray-50"
             >
-              {SITES.map((s) => (
+              {siteOptions.map((s) => (
                 <option key={s} value={s}>
                   {s}
                 </option>
@@ -409,14 +523,20 @@ function CreditNoteForm({
               onChange={(e) => {
                 setVendorSearch(e.target.value);
                 if (!e.target.value) {
-                  setVendorId('');
-                  setVendorName('');
+                  setVendorId(editing?.vendor_id ?? '');
+                  setVendorName(editing?.vendor_name ?? '');
                 }
               }}
               onKeyDown={vendorKbd.onKeyDown}
               placeholder={vendorName || 'Type to search vendor...'}
-              className="w-full px-3 py-2.5 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200"
+              disabled={vendorLocked}
+              className="w-full px-3 py-2.5 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-200 disabled:bg-gray-50"
             />
+            {vendorLocked && (
+              <div className="text-[11px] text-gray-500 mt-1">
+                {formatINR(alreadyAllocated)} of this credit is applied to invoices. Remove it under Details to change the vendor.
+              </div>
+            )}
             {vendorSearch && (
               <div className="absolute z-10 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg max-h-48 overflow-y-auto">
                 {vendorMatches.map((v, i) => (
@@ -512,8 +632,8 @@ function CreditNoteForm({
           />
         </div>
 
-        {/* Allocation mode */}
-        <div className="mb-4 border-t border-gray-100 pt-4">
+        {/* Allocation mode. On a saved credit note, allocations and files are under Details. */}
+        {!editing && <div className="mb-4 border-t border-gray-100 pt-4">
           <div className="text-sm font-medium text-gray-700 mb-3">How should this credit be used?</div>
           <div className="flex gap-3">
             <label className={`flex-1 flex items-center gap-2 px-3 py-2 border rounded-lg cursor-pointer text-sm ${allocMode === 'hold' ? 'border-blue-500 bg-blue-50' : 'border-gray-200'}`}>
@@ -525,7 +645,7 @@ function CreditNoteForm({
               Apply to specific invoice(s) now
             </label>
           </div>
-        </div>
+        </div>}
 
         {allocMode === 'apply' && (
           <div className="mb-4 p-3 border border-gray-200 rounded-lg">
@@ -592,7 +712,7 @@ function CreditNoteForm({
         )}
 
         {/* Attachments */}
-        <div className="mb-4">
+        {!editing && <div className="mb-4">
           <label className="block text-xs text-gray-500 mb-1">Attachments (vendor CN copy, proof of return, etc.)</label>
           <input
             ref={fileInputRef}
@@ -604,7 +724,7 @@ function CreditNoteForm({
           {pendingFiles.length > 0 && (
             <div className="mt-2 text-xs text-gray-500">{pendingFiles.length} file(s) selected</div>
           )}
-        </div>
+        </div>}
 
         {/* Inline error right above the actions so it's never out of view */}
         {error && (
@@ -619,7 +739,7 @@ function CreditNoteForm({
             disabled={saving}
             className="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm hover:bg-blue-700 disabled:opacity-50"
           >
-            {saving ? 'Saving...' : 'Save Credit Note'}
+            {saving ? 'Saving...' : editing ? 'Save Changes' : 'Save Credit Note'}
           </button>
           <button
             type="button"

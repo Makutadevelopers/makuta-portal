@@ -6,7 +6,9 @@
 // Mounted under /api/export, which is already restricted to ho + mgmt.
 
 import { Request, Response, NextFunction } from 'express';
+import { z } from 'zod';
 import { query } from '../db/query';
+import { listCreditNotesForExport } from '../db/creditNote.queries';
 import { sendTableExport, ExportColumn } from '../services/exportTable';
 
 function parseFormat(req: Request): 'csv' | 'xlsx' | 'pdf' {
@@ -17,36 +19,20 @@ function parseFormat(req: Request): 'csv' | 'xlsx' | 'pdf' {
 const today = () => new Date().toISOString().slice(0, 10);
 
 // ── Credit Notes ──────────────────────────────────────────────────────────────
-interface CreditNoteExportRow {
-  cn_no: string;
-  cn_date: string;
-  vendor_name: string;
-  site: string;
-  base_amount: string;
-  cgst_pct: string;
-  sgst_pct: string;
-  igst_pct: string;
-  total_amount: string;
-  allocated: string;
-  remarks: string | null;
-  created_at: string;
-}
+const creditNoteFiltersSchema = z.object({
+  site: z.string().max(100).optional(),
+  vendor_id: z.string().uuid().optional(),
+  status: z.enum(['none', 'partial', 'full']).optional(),
+  month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
+  from: z.string().date().optional(),
+  to: z.string().date().optional(),
+  search: z.string().max(200).optional(),
+});
 
 export async function exportCreditNotes(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const rows = await query<CreditNoteExportRow>(
-      `SELECT cn.cn_no,
-              TO_CHAR(cn.cn_date, 'YYYY-MM-DD') AS cn_date,
-              cn.vendor_name, cn.site,
-              cn.base_amount::text, cn.cgst_pct::text, cn.sgst_pct::text, cn.igst_pct::text,
-              cn.total_amount::text,
-              COALESCE((SELECT SUM(allocated_amount) FROM credit_note_allocations WHERE credit_note_id = cn.id), 0)::text AS allocated,
-              cn.remarks,
-              TO_CHAR(cn.created_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS created_at
-         FROM credit_notes cn
-        WHERE cn.deleted_at IS NULL
-        ORDER BY cn.cn_date DESC, cn.created_at DESC`,
-    );
+    const { vendor_id: vendorId, ...filters } = creditNoteFiltersSchema.parse(req.query);
+    const rows = await listCreditNotesForExport({ ...filters, vendorId });
 
     const columns: ExportColumn[] = [
       { header: 'CN No' },

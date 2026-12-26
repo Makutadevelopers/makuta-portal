@@ -1,13 +1,15 @@
 // credit-note.routes.ts
 // Auth required on all routes. RBAC:
 //   list / detail:              all roles (site-scoped for site)
-//   create / update / allocate: ho + site
+//   create / allocate:          ho + site
+//   update:                     Audit login only (middleware/auditTools.ts)
 //   delete (soft):              ho
 //   vendor balance / suggestions: ho + mgmt
 
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/rbac';
+import { requireAuditTools } from '../middleware/auditTools';
 import {
   listCreditNotes,
   getCreditNote,
@@ -30,7 +32,7 @@ router.get('/invoice/:invoiceId/suggestions', requireRole(['ho', 'site']), getIn
 router.get('/:id', getCreditNote);
 
 router.post('/', requireRole(['ho', 'site']), createCreditNote);
-router.patch('/:id', requireRole(['ho', 'site']), updateCreditNote);
+router.patch('/:id', requireAuditTools, updateCreditNote);
 router.delete('/:id', requireRole(['ho']), deleteCreditNote);
 
 router.post('/:id/allocations', requireRole(['ho', 'site']), addAllocation);

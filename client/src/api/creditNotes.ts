@@ -21,8 +21,8 @@ export function createCreditNote(data: CreateCreditNoteData): Promise<CreditNote
   });
 }
 
-export function updateCreditNote(id: string, data: Partial<CreateCreditNoteData>): Promise<CreditNote> {
-  return apiFetch<CreditNote>(`/credit-notes/${id}`, {
+export function updateCreditNote(id: string, data: Partial<CreateCreditNoteData>): Promise<{ id: string }> {
+  return apiFetch<{ id: string }>(`/credit-notes/${id}`, {
     method: 'PATCH',
     body: JSON.stringify(data),
   });
