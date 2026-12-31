@@ -3145,7 +3145,7 @@ function BulkPayModal({ invoices, agingMap, draftedByInvoice, auditTools, onClos
 
   return (
     <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col" onClick={e => e.stopPropagation()}>
+      <div className="bg-white rounded-xl shadow-2xl w-full max-w-6xl max-h-[90vh] overflow-hidden flex flex-col" onClick={e => e.stopPropagation()}>
         <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between">
           <div>
             <div className="text-base font-medium text-gray-900">Bulk Pay — Single Cheque / Transaction</div>
@@ -3206,7 +3206,7 @@ function BulkPayModal({ invoices, agingMap, draftedByInvoice, auditTools, onClos
             </button>
           </div>
 
-          <div className="border border-gray-100 rounded-lg overflow-hidden">
+          <div className="border border-gray-100 rounded-lg overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-gray-50 text-gray-500 text-xs">
                 <tr>
