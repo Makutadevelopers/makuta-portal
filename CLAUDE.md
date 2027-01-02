@@ -39,7 +39,8 @@ invoices. Head Office processes payments. MD views executive dashboards.
   the whole `ho` role: draft payments, bulk Mark as Not Paid, bank edit,
   "Includes GST %" in Bulk Pay, reconciliation amounts that follow the project
   filter, the cashflow split / payment list / full credit note and petty
-  cash total, and the Credit Notes filters and Edit (since 2026-12-26).
+  cash total, the Credit Notes filters and Edit (since 2026-12-26), and
+  "Add GST %" counted as Allocated on Bank Reconciliation (since 2027-01-02).
 - Gate with `requireAuditTools` / `hasAuditTools` (`middleware/auditTools.ts`)
   on the server and `client/src/utils/auditTools.ts` in the UI.
 - Everyone else keeps the earlier screens and figures, so the Cashflow total

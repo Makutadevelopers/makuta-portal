@@ -384,6 +384,7 @@ interface AllocationDetail {
 
 export async function listReconciliation(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const countAddedGst = hasAuditTools(req.user);
     const txns = await query<ReconciliationRow>(
       // Only count payments whose invoice is still live — a payment on a
       // soft-deleted invoice is hidden everywhere else, so it must not show or
@@ -392,7 +393,8 @@ export async function listReconciliation(req: Request, res: Response, next: Next
               vu.name AS verified_by_name,
               -- GST added on top is part of the cheque amount (migration 052),
               -- so it has to count as allocated or the cheque never tallies.
-              COALESCE(SUM(p.amount + p.gst_added_amount), 0)::NUMERIC(14,2) AS allocated_total,
+              -- Audit login only; other logins keep the cash-only figure.
+              COALESCE(SUM(p.amount + CASE WHEN $1::boolean THEN p.gst_added_amount ELSE 0 END), 0)::NUMERIC(14,2) AS allocated_total,
               COUNT(p.id)                               AS allocation_count
        FROM bank_transactions bt
        LEFT JOIN payments p ON p.bank_txn_id = bt.id
@@ -404,7 +406,8 @@ export async function listReconciliation(req: Request, res: Response, next: Next
        -- whose only invoice was deleted; neither belongs on the reconciliation
        -- view. Restore-safe (no data mutation) and keeps totals honest.
        HAVING COUNT(p.id) > 0
-       ORDER BY bt.txn_date DESC, bt.created_at DESC`
+       ORDER BY bt.txn_date DESC, bt.created_at DESC`,
+      [countAddedGst]
     );
 
     const txnIds = txns.map(t => t.id);
@@ -413,8 +416,8 @@ export async function listReconciliation(req: Request, res: Response, next: Next
       const rows = await query<AllocationDetail & { bank_txn_id: string }>(
         `SELECT p.id AS payment_id,
                 p.bank_txn_id,
-                p.amount + p.gst_added_amount AS allocated_amount,
-                p.gst_added_amount,
+                p.amount + CASE WHEN $2::boolean THEN p.gst_added_amount ELSE 0 END AS allocated_amount,
+                CASE WHEN $2::boolean THEN p.gst_added_amount ELSE 0 END AS gst_added_amount,
                 i.id AS invoice_id,
                 i.invoice_no,
                 i.vendor_name,
@@ -426,7 +429,7 @@ export async function listReconciliation(req: Request, res: Response, next: Next
          WHERE p.bank_txn_id = ANY($1::uuid[])
            AND i.deleted_at IS NULL
          ORDER BY i.invoice_no`,
-        [txnIds]
+        [txnIds, countAddedGst]
       );
       allocMap = rows.reduce<Record<string, AllocationDetail[]>>((acc, r) => {
         const { bank_txn_id, ...rest } = r;

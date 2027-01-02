@@ -9,7 +9,7 @@ export interface BankTxnAllocation {
   invoice_amount: number;
   /** Money from the cheque for this invoice, including gst_added_amount. */
   allocated_amount: number;
-  /** GST paid on top of the invoice ("Add GST %"). */
+  /** GST paid on top of the invoice ("Add GST %"). Always 0 except for the Audit login. */
   gst_added_amount: number;
   payment_status: string;
 }
