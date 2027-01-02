@@ -408,7 +408,12 @@ export default function BankReconciliation() {
                   <td className="px-3 py-2 text-gray-700">{a.vendor_name}</td>
                   <td className="px-3 py-2 text-gray-600">{a.site}</td>
                   <td className="px-3 py-2 text-right text-gray-700">{formatINR(a.invoice_amount)}</td>
-                  <td className="px-3 py-2 text-right font-medium text-gray-900">{formatINR(a.allocated_amount)}</td>
+                  <td className="px-3 py-2 text-right font-medium text-gray-900">
+                    {formatINR(a.allocated_amount)}
+                    {a.gst_added_amount > 0 && (
+                      <div className="text-[10px] font-normal text-green-600">incl. {formatINR(a.gst_added_amount)} GST added</div>
+                    )}
+                  </td>
                   <td className="px-3 py-2 text-center">
                     <span className={`inline-flex px-2 py-0.5 text-[10px] rounded-full ${
                       a.payment_status === 'Paid' ? 'bg-green-50 text-green-700' :

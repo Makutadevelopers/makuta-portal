@@ -378,6 +378,7 @@ interface AllocationDetail {
   site: string;
   invoice_amount: string | number;
   allocated_amount: string | number;
+  gst_added_amount: string | number;
   payment_status: string;
 }
 
@@ -389,7 +390,9 @@ export async function listReconciliation(req: Request, res: Response, next: Next
       // tally here either.
       `SELECT bt.*,
               vu.name AS verified_by_name,
-              COALESCE(SUM(p.amount), 0)::NUMERIC(14,2) AS allocated_total,
+              -- GST added on top is part of the cheque amount (migration 052),
+              -- so it has to count as allocated or the cheque never tallies.
+              COALESCE(SUM(p.amount + p.gst_added_amount), 0)::NUMERIC(14,2) AS allocated_total,
               COUNT(p.id)                               AS allocation_count
        FROM bank_transactions bt
        LEFT JOIN payments p ON p.bank_txn_id = bt.id
@@ -410,7 +413,8 @@ export async function listReconciliation(req: Request, res: Response, next: Next
       const rows = await query<AllocationDetail & { bank_txn_id: string }>(
         `SELECT p.id AS payment_id,
                 p.bank_txn_id,
-                p.amount AS allocated_amount,
+                p.amount + p.gst_added_amount AS allocated_amount,
+                p.gst_added_amount,
                 i.id AS invoice_id,
                 i.invoice_no,
                 i.vendor_name,
@@ -453,6 +457,7 @@ export async function listReconciliation(req: Request, res: Response, next: Next
           ...a,
           invoice_amount: Number(a.invoice_amount),
           allocated_amount: Number(a.allocated_amount),
+          gst_added_amount: Number(a.gst_added_amount),
         })),
       };
     });
